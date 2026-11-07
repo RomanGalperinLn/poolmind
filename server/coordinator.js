@@ -599,7 +599,12 @@ function startHttp() {
         let tokens = 0
         const history = messages.map((m) => ({ role: m.role, content: m.content }))
         // Qwen3 thinks by default; skip it for interactive answers.
-        if (model.noThink) history.unshift({ role: 'system', content: '/no_think' })
+        if (model.noThink) {
+          // Qwen3's soft switch: "/no_think" in the latest user turn turns its reasoning phase off
+          // (a separate system message is ignored by some chat templates).
+          const last = history.findLastIndex((m) => m.role === 'user')
+          if (last !== -1 && !history[last].content.includes('/no_think')) history[last] = { ...history[last], content: `${history[last].content} /no_think` }
+        }
         const run = completion({ modelId, history, stream: true, captureThinking: true })
         const stopIfGone = () => aborted && cancel({ requestId: run.requestId }).catch(() => {})
         res.on('close', stopIfGone)
