@@ -3,6 +3,7 @@
 // and serves an OpenAI-compatible chat endpoint plus /pool/status.
 // Run under scripts/start_pool.sh, which restarts it (and so re-discovers and re-splits)
 // whenever a worker drops out.
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -17,9 +18,24 @@ const LOAD_TIMEOUT_MS = Number(process.env.POOL_LOAD_TIMEOUT_MS || 10 * 60 * 100
 const MISSES_BEFORE_LOST = 3
 const MAX_PROMPT_CHARS = 24000
 
+/**
+ * Exit so start_pool.sh restarts us. Kill our QVAC worker process hard first: one stuck talking to a
+ * vanished laptop survives the SDK's SIGTERM and keeps the other workers' single RPC connection,
+ * so the next host's model load would hang.
+ */
+function restart() {
+  try {
+    const children = execFileSync('pgrep', ['-P', String(process.pid)], { encoding: 'utf8' }).split('\n').filter(Boolean)
+    for (const pid of children) process.kill(Number(pid), 'SIGKILL')
+  } catch {
+    // pgrep exits 1 when there are no children
+  }
+  process.exit(EXIT_RESTART)
+}
+
 function stalled() {
   setState('down', `No tokens for ${STALL_MS / 1000} s — a worker probably dropped; restarting`)
-  process.exit(EXIT_RESTART)
+  restart()
 }
 const config = loadPoolConfig()
 const model = poolModel()
@@ -201,7 +217,7 @@ async function loadPool(workers) {
   const started = Date.now()
   const loadTimer = setTimeout(() => {
     setState('down', `Model load took longer than ${LOAD_TIMEOUT_MS / 60000} min — restarting`)
-    process.exit(EXIT_RESTART)
+    restart()
   }, LOAD_TIMEOUT_MS)
   modelId = await loadModel({
     modelSrc: model.src,
@@ -246,7 +262,7 @@ function watchWorkers() {
       const lost = status.members.filter((m) => !m.online)
       if ((status.state === 'ready' || status.state === 'loading') && lost.length) {
         setState('down', `Lost ${lost.map((m) => m.name).join(', ')} — restarting the pool host`)
-        setTimeout(() => process.exit(EXIT_RESTART), 1500)
+        setTimeout(() => restart(), 1500)
       }
     } finally {
       running = false
@@ -277,7 +293,6 @@ function runSerial(task) {
 
 function startHttp() {
   const app = express()
-  app.use(express.json({ limit: '2mb' }))
   // With POOL_SECRET set, only laptops that know it can use or inspect the pool.
   const token = apiToken()
   if (!token) console.warn('[pool] ⚠ POOL_SECRET not set: anyone on this network can use the pool endpoint')
@@ -285,6 +300,7 @@ function startHttp() {
     if (token && req.get('authorization') !== `Bearer ${token}`) return res.status(401).json({ error: { message: 'missing or wrong pool token (check POOL_SECRET)' } })
     next()
   })
+  app.use(express.json({ limit: '2mb' })) // after the token check: strangers get a 401, not a parse error
 
   app.get('/pool/status', (_req, res) => res.json(status))
   app.get('/v1/models', (_req, res) => res.json({ object: 'list', data: [{ id: model.key, object: 'model', owned_by: 'poolmind' }] }))
@@ -361,14 +377,21 @@ function startHttp() {
       // Anything else (e.g. a prompt that does not fit the context) leaves the pool healthy.
       if (/worker|rpc|crash|abort|connection|socket/i.test(`${error?.name} ${error?.message}`)) {
         setState('down', `Generation failed: ${error.message}`)
-        setTimeout(() => process.exit(EXIT_RESTART), 500)
+        setTimeout(() => restart(), 500)
       }
     }
   })
 
   // Other laptops' apps call this over the hotspot; POOL_BIND=127.0.0.1 keeps it local-only.
   const bind = process.env.POOL_BIND || '0.0.0.0'
-  app.listen(config.hostPort, bind, () => console.log(`[pool] OpenAI-compatible endpoint on http://${bind}:${config.hostPort}/v1/chat/completions`))
+  app.listen(config.hostPort, bind, (error) => {
+    // Express 5 reports listen errors (e.g. port in use) here instead of throwing.
+    if (error) {
+      console.error(`✖ Cannot listen on ${bind}:${config.hostPort} (${error.code}) — is another pool host running?`)
+      process.exit(1)
+    }
+    console.log(`[pool] OpenAI-compatible endpoint on http://${bind}:${config.hostPort}/v1/chat/completions`)
+  })
 }
 
 async function main() {
@@ -384,7 +407,7 @@ async function main() {
   } catch (error) {
     console.error('[pool] failed:', error)
     setState('down', error.message)
-    setTimeout(() => process.exit(EXIT_RESTART), 3000)
+    setTimeout(() => restart(), 3000)
   }
 }
 

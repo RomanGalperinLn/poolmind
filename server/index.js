@@ -161,7 +161,14 @@ app.post('/api/ask', async (req, res) => {
 })
 
 // ---- Start ---------------------------------------------------------------------------
-app.listen(PORT, HOST, () => console.log(`PoolMind on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`))
+app.listen(PORT, HOST, (error) => {
+  // Express 5 reports listen errors (e.g. port in use) here instead of throwing.
+  if (error) {
+    console.error(`✖ Cannot listen on ${HOST}:${PORT} (${error.code}) — is PoolMind already running? Set PORT to use another port.`)
+    process.exit(1)
+  }
+  console.log(`PoolMind on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`)
+})
 startPolling()
 initLocalModels().then(() => {
   if (targetLang !== 'off') translateText('Hello.', targetLang).then(() => (translationState.state = 'ready'), (e) => Object.assign(translationState, { state: 'error', error: e.message }))
