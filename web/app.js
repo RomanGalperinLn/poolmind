@@ -120,7 +120,7 @@ function renderPool(pool) {
 
   // Deep button tells you where the answer will come from before you press it.
   if (ready) {
-    els.deepSub.textContent = `Pool · ${host.members.length} laptops · ${host.model.label}`
+    els.deepSub.textContent = `Pool · ${host.members.length <= 3 ? host.members.map((x) => String(x.name)).join(' + ') : `${host.members.length} laptops`} · ${String(host.model.label)}`
     els.deepBtn.classList.remove('down')
   } else {
     els.deepSub.textContent = 'Pool unavailable → answers on this laptop'
