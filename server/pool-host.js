@@ -3,7 +3,9 @@
 // and serves an OpenAI-compatible chat endpoint plus /pool/status.
 // Run under scripts/start_pool.sh, which restarts it (and so re-discovers and re-splits)
 // whenever a worker drops out.
+import fs from 'node:fs'
 import os from 'node:os'
+import path from 'node:path'
 import express from 'express'
 import { discoverRpcServers, getRpcDeviceMap, loadModel, completion, close } from '@qvac/sdk'
 import { loadPoolConfig } from './poolConfig.js'
@@ -91,15 +93,30 @@ export function layerRanges(nLayers, weights) {
 
 const workerInfo = new Map() // rpc url -> heartbeat payload
 
+// Workers from the last successful pool, kept across host restarts so the UI can show
+// "Laptop C · offline" instead of silently forgetting it.
+const knownFile = path.join(os.tmpdir(), `poolmind-known-workers-${config.hostPort}.json`)
+function loadKnownWorkers() {
+  try {
+    return JSON.parse(fs.readFileSync(knownFile, 'utf8'))
+  } catch {
+    return []
+  }
+}
+function saveKnownWorkers(members) {
+  const workers = members.filter((m) => m.role === 'worker').map(({ name, url }) => ({ name, url }))
+  fs.writeFileSync(knownFile, JSON.stringify(workers))
+}
+
 async function discoverWorkers() {
+  const known = loadKnownWorkers()
   for (let attempt = 1; ; attempt++) {
     let found
     if (config.servers.length) {
       // Static list (no Hyperswarm discovery): one device per server assumed.
-      setState('discovering', `Checking ${config.servers.length} configured workers (attempt ${attempt})`)
       found = config.servers.map((url) => ({ url, static: true, rdmaAvailable: false, devices: [{ index: 0, freeMemory: 0, totalMemory: 0 }] }))
     } else {
-      setState('discovering', `Looking for workers on Hyperswarm topic "${config.topic}" (attempt ${attempt}, need ${config.minWorkers})`)
+      if (attempt === 1) setState('discovering', `Looking for worker laptops on the Hyperswarm topic`)
       found = await discoverRpcServers({ topic: config.topic, timeoutMs: config.discoveryTimeoutMs })
     }
     const alive = []
@@ -110,8 +127,14 @@ async function discoverWorkers() {
       alive.push(candidate)
     }
     alive.sort((a, b) => a.url.localeCompare(b.url))
-    status.members = describeMembers(alive, null)
+    const missing = known.filter((k) => !alive.some((a) => a.url === k.url))
+    status.members = [
+      ...describeMembers(alive, null),
+      ...missing.map((k) => ({ name: k.name, role: 'worker', url: k.url, device: '—', totalMemoryGB: null, freeMemoryGB: null, online: false }))
+    ]
     if (alive.length >= config.minWorkers) return alive
+    const waitingFor = missing.length ? ` — waiting for ${missing.map((m) => m.name).join(', ')}` : ''
+    setState('discovering', `Waiting for laptops: ${alive.length} of ${config.minWorkers} workers online${waitingFor}`)
     if (config.servers.length) await new Promise((r) => setTimeout(r, 2000))
   }
 }
@@ -175,10 +198,12 @@ async function loadPool(workers) {
       'split-mode': 'layer',
       'tensor-split': weights.join(','),
       gpu_layers: 999,
-      ctx_size: config.ctxSize
+      ctx_size: config.ctxSize,
+      predict: 900 // cap answer length so one question cannot hold the shared pool for minutes
     }
   })
   status.readySince = Date.now()
+  saveKnownWorkers(status.members)
   setState('ready', `${model.label} split across ${status.members.length} laptops (loaded in ${((Date.now() - started) / 1000).toFixed(0)} s)`)
 }
 

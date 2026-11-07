@@ -135,7 +135,7 @@ function renderPool(pool) {
       const range = m.first != null ? `Layers ${m.first}–${m.last}` : ''
       card.append(el('div', 'layers', `${range}${m.output ? `${range ? ' + ' : ''}output` : ''} <span class="muted">of ${host.model.nLayers}</span>`))
     } else {
-      card.append(el('div', 'sub', 'No layers assigned yet'))
+      card.append(el('div', 'sub', online ? 'No layers assigned yet' : 'Left the pool — its layers are not available'))
     }
     els.poolMembers.append(card)
   }

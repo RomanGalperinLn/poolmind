@@ -42,7 +42,7 @@ export async function initLocalModels() {
     suppress_nst: true,
     temperature: 0.0
   })
-  await loadOne('llm', LOCAL_LLM.label, LOCAL_LLM.src, { ctx_size: 4096 })
+  await loadOne('llm', LOCAL_LLM.label, LOCAL_LLM.src, { ctx_size: 4096, predict: 450 })
   await loadOne('embedder', EMBEDDER.label, EMBEDDER.src, {})
 }
 
