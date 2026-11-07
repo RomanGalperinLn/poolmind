@@ -17,6 +17,10 @@ const STALL_MS = Number(process.env.POOL_STALL_MS || 30000)
 const LOAD_TIMEOUT_MS = Number(process.env.POOL_LOAD_TIMEOUT_MS || 10 * 60 * 1000)
 const MISSES_BEFORE_LOST = 3
 const MAX_PROMPT_CHARS = 24000
+// Joining: look for new workers this often while ready; a newcomer must answer this many checks in
+// a row before we re-split (a laptop flapping on the hotspot must not restart the pool every time).
+const JOIN_CHECK_MS = Number(process.env.POOL_JOIN_CHECK_MS || 10000)
+const JOIN_CONFIRMATIONS = 2
 
 /**
  * Exit so start_pool.sh restarts us. Kill our QVAC worker process hard first: one stuck talking to a
@@ -143,8 +147,9 @@ function loadKnownWorkers() {
     return []
   }
 }
+/** `joined: true` marks a worker that triggered the restart, so the next start can say so. */
 function saveKnownWorkers(members) {
-  const workers = members.filter((m) => m.role === 'worker').map(({ name, url }) => ({ name, url }))
+  const workers = members.filter((m) => m.role === 'worker').map(({ name, url, joined }) => ({ name, url, ...(joined ? { joined: true } : {}) }))
   fs.writeFileSync(knownFile, JSON.stringify(workers))
 }
 
@@ -177,7 +182,22 @@ async function discoverWorkers() {
       ...describeMembers(alive, null),
       ...missing.map((k) => ({ name: k.name, role: 'worker', url: k.url, device: '—', totalMemoryGB: null, freeMemoryGB: null, online: false }))
     ]
-    if (alive.length >= config.minWorkers) return alive
+    if (alive.length >= config.minWorkers) {
+      // A Hyperswarm lookup can miss a peer. If a known worker (e.g. the one that just joined) still
+      // answers its heartbeat, look again a couple of times rather than loading without it, which
+      // would only make the join watcher restart us again. A worker that is gone answers nothing,
+      // so we never wait for it.
+      // Try harder for a worker whose join triggered this restart.
+      const attempts = missing.some((k) => k.joined) ? 6 : 3
+      if (!config.servers.length && attempt < attempts && missing.length) {
+        const stillThere = (await Promise.all(missing.map(async (k) => ((await heartbeat(k.url)) ? k : null)))).filter(Boolean)
+        if (stillThere.length) {
+          setState('discovering', `${stillThere.map((k) => k.name).join(', ')} is online but not on the topic yet — looking again`)
+          continue
+        }
+      }
+      return alive
+    }
     const waitingFor = missing.length ? ` — waiting for ${missing.map((m) => m.name).join(', ')}` : ''
     setState('discovering', `Waiting for laptops: ${alive.length} of ${config.minWorkers} workers online${waitingFor}`)
     if (config.servers.length) await new Promise((r) => setTimeout(r, 2000))
@@ -239,10 +259,37 @@ function describeMembers(workers, weights) {
 async function loadPool(workers) {
   const deviceMap = usableDevices(workers)
   const devices = [...(config.hostDevice === 'none' ? [] : [config.hostDevice]), ...deviceMap.map((d) => d.alias)]
-  const weights = Array.isArray(config.split) && config.split.length === devices.length ? config.split : devices.map(() => 1)
+  // How the engine's load log names each device: RPC<index on that worker>[host:port].
+  const engineNames = [
+    ...(config.hostDevice === 'none' ? [] : [config.hostDevice]),
+    ...deviceMap.map((d) => {
+      const { host, port } = endpointOf(d.url)
+      return `RPC${d.index ?? 0}[${host}:${port}]`
+    })
+  ]
+  const configuredSplit = Array.isArray(config.split) && config.split.length === devices.length
+  const weights = configuredSplit ? config.split : devices.map(() => 1)
+  console.log(
+    `[pool] split over ${devices.join(', ')}: ${
+      configuredSplit
+        ? `config split ${weights.join(':')}`
+        : `equal weights${Array.isArray(config.split) ? ` (config split ${config.split.join(':')} is for ${config.split.length} devices, not ${devices.length})` : ''}`
+    }`
+  )
   status.members = describeMembers(workers, weights)
   status.split = { devices, weights }
-  setState('loading', `Loading ${model.label} across ${status.members.length} laptops`)
+  const known = loadKnownWorkers()
+  const joined = known
+    .filter((k) => k.joined && workers.some((w) => w.url === k.url))
+    .map((k) => status.members.find((m) => m.url === k.url)?.name ?? k.name)
+  // Say "joined" once only, even if this load fails and we restart again.
+  if (known.some((k) => k.joined)) {
+    try {
+      saveKnownWorkers(known.map(({ name, url }) => ({ role: 'worker', name, url })))
+    } catch {}
+  }
+  const joinedNote = joined.length ? `${joined.join(', ')} joined — ` : ''
+  setState('loading', `${joinedNote}Loading ${model.label} across ${status.members.length} laptops`)
   const started = Date.now()
   const loadTimer = setTimeout(() => {
     setState('down', `Model load took longer than ${LOAD_TIMEOUT_MS / 60000} min — restarting`)
@@ -267,7 +314,7 @@ async function loadPool(workers) {
   })
   clearTimeout(loadTimer)
   await new Promise((r) => setTimeout(r, 500)) // let the last log lines arrive
-  applyLoadLog(buffers.stop(), devices)
+  applyLoadLog(buffers.stop(), devices, engineNames)
   status.readySince = Date.now()
   try {
     saveKnownWorkers(status.members)
@@ -286,16 +333,19 @@ async function loadPool(workers) {
  */
 function captureLoadLog() {
   const perDevice = new Map()
-  const re = /\b([A-Za-z]+\d*)(?:_Mapped)?(?:\[[^\]]*\])?\s+(model|KV|compute|output) buffer size =\s+([\d.]+) MiB/
+  const re = /\b([A-Za-z]+\d*)(?:_Mapped)?(\[[^\]]*\])?\s+(model|KV|compute|output) buffer size =\s+([\d.]+) MiB/
   let unsubscribe = () => {}
   try {
     unsubscribe = subscribeServerLogs((log) => {
       const m = re.exec(String(log.message))
       if (!m) return
-      const entry = perDevice.get(m[1]) ?? { model: 0, kv: 0, compute: 0 }
-      const kind = m[2] === 'KV' ? 'kv' : m[2] === 'output' ? 'compute' : m[2]
-      entry[kind] += Number(m[3])
-      perDevice.set(m[1], entry)
+      // Keep the "[host:port]" suffix: each worker numbers its own devices, so two one-GPU workers
+      // both log as RPC0 and only the endpoint tells them apart.
+      const name = m[1] + (m[2] ?? '')
+      const entry = perDevice.get(name) ?? { model: 0, kv: 0, compute: 0 }
+      const kind = m[3] === 'KV' ? 'kv' : m[3] === 'output' ? 'compute' : m[3]
+      entry[kind] += Number(m[4])
+      perDevice.set(name, entry)
     })
   } catch (error) {
     console.warn('[pool] cannot read engine logs; layer map stays computed from the split:', error.message)
@@ -314,12 +364,13 @@ function captureLoadLog() {
  * Replace the split-based estimates with what the engine reported. The KV cache is allocated per
  * layer, so each device's share of it gives its layer count; buffers give the memory its slice uses.
  */
-function applyLoadLog(perDevice, devices) {
+function applyLoadLog(perDevice, devices, engineNames) {
   if (!perDevice.size) return
   const MiB = 1024 * 1024
-  const deviceOf = (member) => (member.role === 'host' ? config.hostDevice : member.device)
-  for (const member of status.members) {
-    const entry = perDevice.get(deviceOf(member))
+  // status.members, devices and engineNames are in the same order (host first, then deviceMap).
+  const entryOf = (i) => perDevice.get(engineNames[i]) ?? perDevice.get(devices[i])
+  for (const [i, member] of status.members.entries()) {
+    const entry = entryOf(i)
     if (!entry) continue
     // The host also holds the CPU-side buffers (token embeddings, output staging).
     const cpu = member.role === 'host' ? perDevice.get('CPU') : null
@@ -327,7 +378,7 @@ function applyLoadLog(perDevice, devices) {
     member.sliceGB = round((mib * MiB) / GB, 2)
     member.sliceSource = 'log'
   }
-  const kv = devices.map((d) => perDevice.get(d)?.kv ?? 0)
+  const kv = devices.map((_, i) => entryOf(i)?.kv ?? 0)
   const kvTotal = kv.reduce((a, b) => a + b, 0)
   if (kvTotal > 0 && kv.every((k) => k > 0)) {
     const counts = kv.map((k) => Math.round((model.nLayers * k) / kvTotal))
@@ -386,10 +437,107 @@ function validateMessages(messages) {
 
 // One generation at a time: the pipeline is shared by every client laptop.
 let queue = Promise.resolve()
+let pendingRequests = 0 // running + queued; the join watcher only restarts when this is 0
+let joiningNames = null // set while a confirmed newcomer waits for the queue to drain: no new requests
 function runSerial(task) {
-  const next = queue.catch(() => {}).then(task)
+  pendingRequests++
+  const next = queue
+    .catch(() => {})
+    .then(task)
+    .finally(() => pendingRequests--)
   queue = next
   return next
+}
+
+/**
+ * Workers that are online but not in the loaded pool. Static mode: configured servers we did not
+ * load. Discovery mode: workers announced on the topic (private addresses only, with a usable device).
+ * @returns {Promise<{url: string, name: string}[]>}
+ */
+async function joinCandidates(loadedUrls) {
+  let urls
+  if (config.servers.length) {
+    urls = config.servers.filter((url) => !loadedUrls.has(url))
+  } else {
+    let found = []
+    try {
+      found = await discoverRpcServers({ topic: config.topic, timeoutMs: config.discoveryTimeoutMs })
+    } catch (error) {
+      console.warn('[pool] join check: discovery failed:', error.message)
+    }
+    urls = found
+      .filter((c) => !loadedUrls.has(c.url) && isPrivateIPv4(endpointOf(c.url).host) && usableDevices([c]).length > 0)
+      .map((c) => c.url)
+  }
+  const checked = await Promise.all(
+    [...new Set(urls)].map(async (url) => {
+      const info = await heartbeat(url)
+      if (!info) return null
+      workerInfo.set(url, info)
+      return { url, name: config.workerNames[url] || info.name || `Worker ${url}` }
+    })
+  )
+  return checked.filter(Boolean)
+}
+
+/**
+ * "Join the pool": while ready, every JOIN_CHECK_MS look for workers that are online but not loaded.
+ * Once one has answered JOIN_CONFIRMATIONS checks in a row, wait for the request queue to drain,
+ * then restart (exit 75) so the next start loads the model split across everyone.
+ */
+function watchForJoins(loadedWorkers) {
+  const loadedUrls = new Set(loadedWorkers.map((w) => w.url))
+  const hostCount = config.hostDevice === 'none' ? 0 : 1
+  const streak = new Map() // url -> {url, name, count}
+  let running = false
+  setInterval(async () => {
+    if (running || status.state !== 'ready') return
+    running = true
+    try {
+      const candidates = await joinCandidates(loadedUrls)
+      for (const url of streak.keys()) if (!candidates.some((c) => c.url === url)) streak.delete(url)
+      for (const c of candidates) {
+        const count = (streak.get(c.url)?.count ?? 0) + 1
+        streak.set(c.url, { ...c, count })
+        if (count === 1) console.log(`[pool] ${c.name} (${c.url}) is online but not in the pool — confirming`)
+      }
+      const confirmed = [...streak.values()].filter((c) => c.count >= JOIN_CONFIRMATIONS)
+      if (!confirmed.length) return
+
+      // Don't cut off an answer: wait until nothing is running or queued.
+      // Turn away new requests meanwhile (503; client apps fall back to local) so a busy pool
+      // still drains and the join cannot be postponed forever.
+      if (pendingRequests > 0) {
+        joiningNames = confirmed.map((c) => c.name).join(', ')
+        console.log(`[pool] ${joiningNames} ready to join — finishing ${pendingRequests} request(s) first`)
+        while (pendingRequests > 0 && status.state === 'ready') await new Promise((r) => setTimeout(r, 500))
+        // The answer may have taken minutes: make sure the newcomers are still there.
+        const back = await Promise.all(confirmed.map((c) => heartbeat(c.url)))
+        confirmed.forEach((c, i) => back[i] || streak.delete(c.url))
+        if (back.some((b) => !b)) {
+          joiningNames = null // nobody to add after all; reopen the pool
+          return
+        }
+      }
+      if (status.state !== 'ready') return // e.g. a worker was lost meanwhile; that restart wins
+
+      const names = confirmed.map((c) => c.name).join(', ')
+      const laptops = hostCount + loadedUrls.size + confirmed.length
+      // Setting a non-ready state first makes new requests get a 503 instead of starting a generation.
+      setState('loading', `${names} joined — re-splitting the model across ${laptops} laptops`)
+      try {
+        saveKnownWorkers([...status.members, ...confirmed.map((c) => ({ role: 'worker', name: c.name, url: c.url, joined: true }))])
+      } catch (error) {
+        console.warn('[pool] could not save known workers:', error.message)
+      }
+      // Give the dashboard a moment to show the join message, then restart exactly like a lost worker
+      // does (SIGKILL the QVAC child, exit 75).
+      await new Promise((r) => setTimeout(r, 1500))
+      restart()
+    } finally {
+      running = false
+    }
+  }, JOIN_CHECK_MS).unref()
 }
 
 function startHttp() {
@@ -408,6 +556,7 @@ function startHttp() {
 
   app.post('/v1/chat/completions', async (req, res) => {
     if (status.state !== 'ready') return res.status(503).json({ error: { message: `Pool not ready: ${status.message}` } })
+    if (joiningNames) return res.status(503).json({ error: { message: `${joiningNames} is joining the pool — re-splitting after the current answer` } })
     const messages = req.body?.messages
     const invalid = validateMessages(messages)
     if (invalid) return res.status(400).json({ error: { message: invalid } })
@@ -506,6 +655,7 @@ async function main() {
     const workers = await discoverWorkers()
     watchWorkers()
     await loadPool(workers)
+    watchForJoins(workers)
   } catch (error) {
     console.error('[pool] failed:', error)
     setState('down', error.message)

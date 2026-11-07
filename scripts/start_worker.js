@@ -5,8 +5,8 @@
 // Default device: MTL0 on macOS, CUDA0 on Windows/Linux with a usable NVIDIA GPU, else CPU (server/devices.js).
 // Local single-machine test (nothing exposed, no announcement):
 //   node scripts/start_worker.js --host 127.0.0.1 --port 50052 --no-announce
+import { execFileSync } from 'node:child_process'
 import http from 'node:http'
-import net from 'node:net'
 import os from 'node:os'
 import { startRpcServer, stopRpcServer, close, heartbeat } from '@qvac/sdk'
 import { setGlobalConsoleOutput, setGlobalLogLevel } from '@qvac/sdk/logging'
@@ -17,6 +17,7 @@ const args = process.argv.slice(2)
 const arg = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined)
 
 const config = loadPoolConfig()
+let qvacPids = null // the SDK's QVAC child process, recorded once the RPC server is up
 if (args.includes('--verbose')) {
   // Shows the native RPC server's own log (connections, errors) in this terminal.
   setGlobalConsoleOutput(true)
@@ -107,32 +108,33 @@ function startHeartbeat() {
  * this Node process would keep answering /health. Exit instead so the pool host sees us leave;
  * scripts/supervise.js (npm run worker) restarts a clean worker.
  */
+/** PIDs of this process's children (the SDK's QVAC worker). POSIX only; [] elsewhere or on error. */
+function childPids() {
+  if (process.platform === 'win32') return []
+  try {
+    return execFileSync('pgrep', ['-P', String(process.pid)], { encoding: 'utf8' }).split('\n').filter(Boolean)
+  } catch {
+    return []
+  }
+}
+
 function watchQvacWorker() {
+  qvacPids = childPids().join(',')
   setInterval(async () => {
     const ok = await Promise.race([heartbeat().then(() => true, () => false), new Promise((r) => setTimeout(() => r(false), 3000))])
     // After a crash the SDK quietly spawns a fresh QVAC process on the next call, which answers
-    // heartbeat() but has no RPC server. A refused connection on our RPC port reveals that.
-    // (A timeout is fine: the port serves one client at a time, so a busy server may not accept.)
-    const refused = ok && (await rpcPortRefused())
-    if ((!ok || refused) && !stopping) {
-      console.error(`✖ QVAC RPC ${refused ? 'server is gone' : 'worker stopped responding'} — exiting so the pool host notices`)
+    // heartbeat() but has no RPC server. On macOS/Linux a changed child PID reveals that.
+    // (Never probe the RPC port itself: it serves one client at a time, so probes pile up in its
+    // backlog while the pool is connected and block the next coordinator's connection.)
+    const pids = childPids().join(',')
+    const respawned = Boolean(qvacPids) && Boolean(pids) && pids !== qvacPids
+    if ((!ok || respawned) && !stopping) {
+      console.error(`✖ QVAC RPC ${respawned ? 'server is gone (QVAC process restarted)' : 'worker stopped responding'} — exiting so the pool host notices`)
       process.exit(70)
     }
   }, 5000).unref()
 }
 
-function rpcPortRefused() {
-  return new Promise((resolve) => {
-    const socket = net.connect({ host, port })
-    const done = (refused) => {
-      socket.destroy()
-      resolve(refused)
-    }
-    socket.setTimeout(1500, () => done(false))
-    socket.once('connect', () => done(false))
-    socket.once('error', (error) => done(error.code === 'ECONNREFUSED'))
-  })
-}
 
 /**
  * Private IPv4 of the real network adapter. Windows laptops often also have Hyper-V / WSL / VPN
