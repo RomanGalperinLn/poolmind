@@ -1,5 +1,8 @@
 // Single place that names every model PoolMind uses, so the setup script,
 // the app and the pool coordinator all agree.
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import * as sdk from '@qvac/sdk'
 
 export const LOCAL_LLM = { src: sdk.LLAMA_3_2_1B_INST_Q4_0, label: 'Llama 3.2 1B' }
@@ -24,5 +27,22 @@ export function poolModel() {
   const key = process.env.POOL_MODEL || 'qwen3-30b-a3b'
   const model = POOL_MODELS[key]
   if (!model) throw new Error(`Unknown POOL_MODEL "${key}". Options: ${Object.keys(POOL_MODELS).join(', ')}`)
-  return { key, ...model }
+  return { key, ...model, src: cachedFile(model.src) ?? model.src }
+}
+
+/**
+ * For a URL source already downloaded by `npm run setup -- --pool`, the cached file in QVAC's model
+ * folder (~/.qvac/models/<hash>_<filename>). Loading it by path skips the network check against the
+ * URL, so the pool also starts with Wi-Fi off.
+ */
+function cachedFile(src) {
+  if (typeof src !== 'string' || !/^https?:\/\//.test(src)) return null
+  const name = decodeURIComponent(src.split('/').pop())
+  const dir = path.join(os.homedir(), '.qvac', 'models')
+  try {
+    const hit = fs.readdirSync(dir).find((f) => f.endsWith(`_${name}`) && fs.statSync(path.join(dir, f)).size > 100 * 1024 ** 2)
+    return hit ? path.join(dir, hit) : null
+  } catch {
+    return null
+  }
 }
