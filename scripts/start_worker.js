@@ -66,8 +66,10 @@ const BIND_RETRIES = 5
 const BIND_RETRY_MS = 2000
 // QVAC liveness watch: one heartbeat() every 5 s, 3 s timeout, exit after 3 misses in a row.
 const WATCH_INTERVAL_MS = 5000
-const HEARTBEAT_TIMEOUT_MS = 3000
-const MAX_MISSED_HEARTBEATS = 3
+// Generous: while the pool host streams gigabytes of weights into this worker, its QVAC process
+// answers slowly. A crashed process is caught at once by the PID check instead.
+const HEARTBEAT_TIMEOUT_MS = Number(process.env.WORKER_HEARTBEAT_TIMEOUT_MS || 10000)
+const MAX_MISSED_HEARTBEATS = Number(process.env.WORKER_MAX_MISSED_HEARTBEATS || 12)
 
 /** The port may still be held for a moment by a QVAC process we just killed (supervisor restart). */
 function isAddressInUse(error) {

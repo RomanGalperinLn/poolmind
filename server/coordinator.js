@@ -18,6 +18,9 @@ const STALL_MS = Number(process.env.POOL_STALL_MS || 30000)
 const FIRST_EVENT_MS = Number(process.env.POOL_FIRST_EVENT_MS || 90000)
 const LOAD_TIMEOUT_MS = Number(process.env.POOL_LOAD_TIMEOUT_MS || 10 * 60 * 1000)
 const MISSES_BEFORE_LOST = 3
+// While the model loads, gigabytes of weights saturate the Wi-Fi and the worker, so heartbeats are
+// slow. Only give up on a worker after ~2 minutes of silence then (a dead worker also fails the load).
+const MISSES_WHILE_LOADING = Number(process.env.POOL_LOADING_MISSES || 40)
 const MAX_PROMPT_CHARS = 24000
 // Joining: look for new workers this often while ready; a newcomer must answer this many checks in
 // a row before we re-split (a laptop flapping on the hotspot must not restart the pool every time).
@@ -412,13 +415,14 @@ function watchWorkers() {
         status.members
           .filter((m) => m.role === 'worker')
           .map(async (member) => {
-            const info = await heartbeat(member.url)
+            const loading = status.state === 'loading'
+            const info = await heartbeat(member.url, loading ? 5000 : 2500)
             misses.set(member.url, info ? 0 : (misses.get(member.url) ?? 0) + 1)
             // A worker that restarted between two checks answers again, but our RPC connection to it
             // is gone: its uptime going backwards counts as lost.
             const restarted = info && uptimes.has(member.url) && Number(info.uptimeMs) < uptimes.get(member.url)
             if (info) uptimes.set(member.url, Number(info.uptimeMs))
-            member.online = !restarted && misses.get(member.url) < MISSES_BEFORE_LOST
+            member.online = !restarted && misses.get(member.url) < (loading ? MISSES_WHILE_LOADING : MISSES_BEFORE_LOST)
           })
       )
       const lost = status.members.filter((m) => !m.online)
