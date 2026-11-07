@@ -3,7 +3,6 @@
 // and serves an OpenAI-compatible chat endpoint plus /pool/status.
 // Run under scripts/start_pool.sh, which restarts it (and so re-discovers and re-splits)
 // whenever a worker drops out.
-import net from 'node:net'
 import os from 'node:os'
 import express from 'express'
 import { discoverRpcServers, getRpcDeviceMap, loadModel, completion, close } from '@qvac/sdk'
@@ -11,6 +10,12 @@ import { loadPoolConfig } from './poolConfig.js'
 import { poolModel } from './models.js'
 
 const EXIT_RESTART = 75
+const STALL_MS = Number(process.env.POOL_STALL_MS || 30000)
+
+function stalled() {
+  setState('down', `No tokens for ${STALL_MS / 1000} s — a worker probably dropped; restarting`)
+  process.exit(EXIT_RESTART)
+}
 const config = loadPoolConfig()
 const model = poolModel()
 const GB = 1024 ** 3
@@ -46,18 +51,19 @@ function endpointOf(url) {
   return { host: bare.slice(0, i), port: Number(bare.slice(i + 1)) }
 }
 
-function probe(url, timeoutMs = 1200) {
+/**
+ * Worker liveness via its heartbeat on RPC port + 1. (Probing the RPC port itself does not work:
+ * the server serves one client at a time, so probes pile up in its backlog while we are connected.)
+ * @returns {Promise<{name: string, totalMemory: number} | null>}
+ */
+async function heartbeat(url, timeoutMs = 1500) {
   const { host, port } = endpointOf(url)
-  return new Promise((resolve) => {
-    const socket = net.connect({ host, port })
-    const done = (ok) => {
-      socket.destroy()
-      resolve(ok)
-    }
-    socket.setTimeout(timeoutMs, () => done(false))
-    socket.once('connect', () => done(true))
-    socket.once('error', () => done(false))
-  })
+  try {
+    const res = await fetch(`http://${host}:${port + 1}/health`, { signal: AbortSignal.timeout(timeoutMs) })
+    return res.ok ? await res.json() : null
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -83,20 +89,40 @@ export function layerRanges(nLayers, weights) {
   return ranges
 }
 
+const workerInfo = new Map() // rpc url -> heartbeat payload
+
 async function discoverWorkers() {
-  if (config.servers.length) {
-    // Static fallback (no Hyperswarm): one device per server assumed.
-    return config.servers.map((url) => ({ url, rdmaAvailable: false, devices: [{ index: 0, freeMemory: 0, totalMemory: 0 }] }))
-  }
   for (let attempt = 1; ; attempt++) {
-    setState('discovering', `Looking for workers on topic "${config.topic}" (attempt ${attempt}, need ${config.minWorkers})`)
-    const found = await discoverRpcServers({ topic: config.topic, timeoutMs: config.discoveryTimeoutMs })
+    let found
+    if (config.servers.length) {
+      // Static list (no Hyperswarm discovery): one device per server assumed.
+      setState('discovering', `Checking ${config.servers.length} configured workers (attempt ${attempt})`)
+      found = config.servers.map((url) => ({ url, static: true, rdmaAvailable: false, devices: [{ index: 0, freeMemory: 0, totalMemory: 0 }] }))
+    } else {
+      setState('discovering', `Looking for workers on Hyperswarm topic "${config.topic}" (attempt ${attempt}, need ${config.minWorkers})`)
+      found = await discoverRpcServers({ topic: config.topic, timeoutMs: config.discoveryTimeoutMs })
+    }
     const alive = []
-    for (const candidate of found) if (await probe(candidate.url)) alive.push(candidate)
+    for (const candidate of found) {
+      const info = await heartbeat(candidate.url)
+      if (!info) continue
+      workerInfo.set(candidate.url, info)
+      alive.push(candidate)
+    }
     alive.sort((a, b) => a.url.localeCompare(b.url))
     status.members = describeMembers(alive, null)
     if (alive.length >= config.minWorkers) return alive
+    if (config.servers.length) await new Promise((r) => setTimeout(r, 2000))
   }
+}
+
+/**
+ * Remote devices to put layers on. Discovery lists every device a worker exposes; skip ones that
+ * report no memory (e.g. a CPU "BLAS" device, which aborts on ops like RMS_NORM).
+ * Statically listed workers have no inventory and are assumed to expose exactly one GPU.
+ */
+function usableDevices(workers) {
+  return getRpcDeviceMap(workers).filter((d) => d.totalMemory > 0 || workers.find((w) => w.url === d.url)?.static)
 }
 
 function describeMembers(workers, weights) {
@@ -112,14 +138,16 @@ function describeMembers(workers, weights) {
       online: true
     })
   }
-  getRpcDeviceMap(workers).forEach((device) => {
+  usableDevices(workers).forEach((device) => {
+    const info = workerInfo.get(device.url)
     members.push({
-      name: config.workerNames[device.url] || `Worker ${device.url.replace(/:\d+$/, '')}`,
+      name: config.workerNames[device.url] || info?.name || `Worker ${device.url}`,
       role: 'worker',
       url: device.url,
       device: device.alias,
-      totalMemoryGB: round(device.totalMemory / GB),
-      freeMemoryGB: round(device.freeMemory / GB),
+      // Discovery reports GPU memory per device; the static list only has the heartbeat's system RAM.
+      totalMemoryGB: round((device.totalMemory || info?.totalMemory || 0) / GB),
+      freeMemoryGB: device.freeMemory ? round(device.freeMemory / GB) : null,
       online: true
     })
   })
@@ -131,7 +159,7 @@ function describeMembers(workers, weights) {
 }
 
 async function loadPool(workers) {
-  const deviceMap = getRpcDeviceMap(workers)
+  const deviceMap = usableDevices(workers)
   const devices = [...(config.hostDevice === 'none' ? [] : [config.hostDevice]), ...deviceMap.map((d) => d.alias)]
   const weights = Array.isArray(config.split) && config.split.length === devices.length ? config.split : devices.map(() => 1)
   status.members = describeMembers(workers, weights)
@@ -158,7 +186,7 @@ function watchWorkers() {
   setInterval(async () => {
     for (const member of status.members) {
       if (member.role !== 'worker') continue
-      member.online = await probe(member.url)
+      member.online = Boolean(await heartbeat(member.url))
     }
     const lost = status.members.filter((m) => !m.online)
     if (status.state === 'ready' && lost.length) {
@@ -197,7 +225,7 @@ function startHttp() {
       `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', model: model.key, choices: [{ index: 0, delta, finish_reason: null }], ...extra })}\n\n`
 
     let aborted = false
-    req.on('close', () => (aborted = true))
+    res.on('close', () => (aborted = !res.writableFinished))
     if (stream) {
       res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' })
       res.flushHeaders()
@@ -212,12 +240,18 @@ function startHttp() {
         // Qwen3 thinks by default; skip it for interactive answers.
         if (model.key.startsWith('qwen3')) history.unshift({ role: 'system', content: '/no_think' })
         const run = completion({ modelId, history, stream: true, captureThinking: true })
+        // A worker that vanishes mid-answer can leave the RPC pipeline blocked rather than erroring.
+        // If nothing arrives for STALL_MS, restart the host; the client app falls back to local.
+        let watchdog = setTimeout(stalled, STALL_MS)
         for await (const event of run.events) {
+          clearTimeout(watchdog)
+          watchdog = setTimeout(stalled, STALL_MS)
           if (event.type !== 'contentDelta' || aborted) continue
           firstTokenMs ??= Date.now() - started
           tokens++
           if (stream) res.write(chunk({ content: event.text }))
         }
+        clearTimeout(watchdog)
         const final = await run.final
         const seconds = (Date.now() - started) / 1000
         return {
@@ -246,7 +280,9 @@ function startHttp() {
     }
   })
 
-  app.listen(config.hostPort, '0.0.0.0', () => console.log(`[pool] OpenAI-compatible endpoint on http://0.0.0.0:${config.hostPort}/v1/chat/completions`))
+  // Other laptops' apps call this over the hotspot; POOL_BIND=127.0.0.1 keeps it local-only.
+  const bind = process.env.POOL_BIND || '0.0.0.0'
+  app.listen(config.hostPort, bind, () => console.log(`[pool] OpenAI-compatible endpoint on http://${bind}:${config.hostPort}/v1/chat/completions`))
 }
 
 async function main() {

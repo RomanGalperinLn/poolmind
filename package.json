@@ -6,7 +6,7 @@
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "start": "node server/index.js",
-    "worker": "node scripts/start_worker.js",
+    "worker": "bash scripts/start_worker.sh",
     "pool": "bash scripts/start_pool.sh",
     "setup": "node scripts/setup_models.js",
     "smoke": "node scripts/smoke_local.js"

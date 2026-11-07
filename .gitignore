@@ -5,3 +5,4 @@ config/pool.json
 .DS_Store
 qvac/*.bundle*
 qvac/worker.scan*
+.tmp/

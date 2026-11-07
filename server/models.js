@@ -11,6 +11,7 @@ export const VAD = sdk.VAD_SILERO_5_1_2
 export const POOL_MODELS = {
   'qwen3-8b': { src: sdk.QWEN3_8B_INST_Q4_K_M, label: 'Qwen3 8B', sizeGB: 5.0, nLayers: 36 },
   'qwen3-4b': { src: sdk.QWEN3_4B_INST_Q4_K_M, label: 'Qwen3 4B', sizeGB: 2.5, nLayers: 36 },
+  'llama-1b': { src: sdk.LLAMA_3_2_1B_INST_Q4_0, label: 'Llama 3.2 1B (test)', sizeGB: 0.8, nLayers: 16 },
   'qwen3.6-27b': { src: sdk.QWEN3_6_27B_MULTIMODAL_Q4_K_XL, label: 'Qwen3.6 27B', sizeGB: 17.6, nLayers: 64 }
 }
 
