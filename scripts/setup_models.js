@@ -1,9 +1,10 @@
 // Downloads (via QVAC's P2P model registry) and caches every model PoolMind needs,
 // so the app runs with Wi-Fi off afterwards.
 //   node scripts/setup_models.js            # local models + default translation (es)
-//   node scripts/setup_models.js --pool     # also the pool model (only needed on the pool host)
+//   node scripts/setup_models.js --pool     # also the pool model (only needed on the pool host, i.e. the MacBook)
+//   POOL_MODEL=qwen2.5-14b node scripts/setup_models.js --pool   # the backup pool model
 //   node scripts/setup_models.js --langs es,zh,fr
-import { loadModel, unloadModel, close } from '@qvac/sdk'
+import { loadModel, unloadModel, downloadAsset, close } from '@qvac/sdk'
 import { LOCAL_LLM, STT, EMBEDDER, VAD, TRANSLATION_TARGETS, poolModel } from '../server/models.js'
 
 const args = process.argv.slice(2)
@@ -39,9 +40,21 @@ try {
     await fetchModel(`Bergamot en→${lang}`, t.src, { engine: 'Bergamot', from: 'en', to: lang })
   }
   if (withPool) {
+    // Pool host only: download into QVAC's cache without loading (it may not fit this laptop alone).
     const pm = poolModel()
-    // Load on CPU only to cache the file; the real pool load splits it across machines.
-    await fetchModel(pm.label, pm.src, { device: 'cpu', ctx_size: 512 })
+    const started = Date.now()
+    let last = -1
+    const file = await downloadAsset({
+      assetSrc: pm.src,
+      onProgress: (p) => {
+        const pct = Math.floor(p.percentage)
+        if (pct !== last && pct % 2 === 0) {
+          last = pct
+          console.log(`  ${pm.label}: ${pct}% (${(p.downloaded / 1e9).toFixed(1)}/${(p.total / 1e9).toFixed(1)} GB)`)
+        }
+      }
+    })
+    console.log(`✓ ${pm.label} cached at ${file} (${((Date.now() - started) / 1000).toFixed(0)} s)`)
   }
   console.log('All models cached.')
 } catch (error) {

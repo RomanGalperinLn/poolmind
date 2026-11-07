@@ -21,8 +21,10 @@ function buildMessages(context, question, mode) {
   ]
 }
 
-function poolLabel(laptops, model) {
-  return `Pool · ${laptops} laptops · ${model}`
+/** "Pool · MacBook + Windows · Qwen3 30B" for small pools, "Pool · 5 laptops · …" for big ones. */
+function poolLabel(names, model) {
+  const who = names.length <= 3 ? names.join(' + ') : `${names.length} laptops`
+  return `Pool · ${who} · ${model}`
 }
 
 /**
@@ -38,10 +40,10 @@ export async function ask({ question, mode }, emit) {
       return answerLocally(question, context, emit, poolSnapshot().error || 'pool not ready')
     }
     const host = poolSnapshot().host
-    emit({ type: 'meta', where: 'pool', label: poolLabel(host.members.length, host.model.label) })
+    emit({ type: 'meta', where: 'pool', label: poolLabel(host.members.map((m) => m.name), host.model.label) })
     try {
       const result = await poolComplete(buildMessages(context, question, 'deep'), (text) => emit({ type: 'token', text }))
-      emit({ type: 'done', tokensPerSecond: result.tokensPerSecond, firstTokenMs: result.firstTokenMs, ms: result.ms, label: poolLabel(result.laptops, result.model) })
+      emit({ type: 'done', tokensPerSecond: result.tokensPerSecond, firstTokenMs: result.firstTokenMs, ms: result.ms, label: poolLabel(result.names ?? host.members.map((m) => m.name), result.model) })
       return
     } catch (error) {
       markDown(error.message)

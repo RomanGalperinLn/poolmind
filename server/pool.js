@@ -113,6 +113,7 @@ export async function poolComplete(messages, onToken) {
       tokensPerSecond: meta.tokens_per_second ?? tokens / ((Date.now() - started) / 1000),
       firstTokenMs: firstTokenMs ?? meta.first_token_ms,
       laptops: meta.laptops,
+      names: meta.names,
       model: meta.model,
       ms: Date.now() - started
     }

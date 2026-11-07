@@ -23,13 +23,18 @@ const MAX_PROMPT_CHARS = 24000
  * vanished laptop survives the SDK's SIGTERM and keeps the other workers' single RPC connection,
  * so the next host's model load would hang.
  */
-function restart() {
+function killChildren() {
+  if (process.platform === 'win32') return // pool host runs on the Mac; no pgrep on Windows
   try {
     const children = execFileSync('pgrep', ['-P', String(process.pid)], { encoding: 'utf8' }).split('\n').filter(Boolean)
     for (const pid of children) process.kill(Number(pid), 'SIGKILL')
   } catch {
     // pgrep exits 1 when there are no children
   }
+}
+
+function restart() {
+  killChildren()
   process.exit(EXIT_RESTART)
 }
 
@@ -44,7 +49,7 @@ const GB = 1024 ** 3
 const status = {
   state: 'starting', // starting | discovering | loading | ready | down
   message: 'Starting',
-  model: { key: model.key, label: model.label, sizeGB: round((model.src.expectedSize ?? model.sizeGB * 1e9) / 1e9), nLayers: model.nLayers },
+  model: { key: model.key, label: model.label, sizeGB: round((model.src?.expectedSize ?? model.sizeGB * 1e9) / 1e9), nLayers: model.nLayers },
   members: [],
   split: null,
   lastTokensPerSecond: null,
@@ -62,9 +67,20 @@ function round(n, digits = 1) {
 }
 
 function setState(state, message) {
+  const changed = status.state !== state || status.message !== message
   status.state = state
   status.message = message
-  console.log(`[pool] ${state}: ${message}`)
+  if (changed) console.log(`[pool] ${state}: ${message}`)
+}
+
+/**
+ * Memory this laptop can give the model. On Apple Silicon the GPU may only wire part of unified
+ * memory by default (about 2/3 up to 32 GB, 3/4 above; raise with `sudo sysctl iogpu.wired_limit_mb`).
+ */
+function hostUsable() {
+  const ram = os.totalmem() / GB
+  if (process.platform === 'darwin') return { usableGB: round(ram * (ram <= 32 ? 2 / 3 : 3 / 4)), usableNote: 'macOS default GPU budget' }
+  return { usableGB: round(ram), usableNote: 'RAM' }
 }
 
 /** host:port from a server url such as "192.168.1.5:50052" or "tcp://192.168.1.5:50052". */
@@ -178,12 +194,13 @@ function describeMembers(workers, weights) {
   const members = []
   if (config.hostDevice !== 'none') {
     members.push({
-      name: `${config.hostName} (host)`,
+      name: config.hostName,
       role: 'host',
       url: `localhost`,
       device: config.hostDevice,
       totalMemoryGB: round(os.totalmem() / GB),
       freeMemoryGB: null,
+      ...hostUsable(),
       online: true
     })
   }
@@ -197,6 +214,10 @@ function describeMembers(workers, weights) {
       // Discovery reports GPU memory per device; the static list only has the heartbeat's system RAM.
       totalMemoryGB: round((device.totalMemory || info?.totalMemory || 0) / GB),
       freeMemoryGB: device.freeMemory ? round(device.freeMemory / GB) : null,
+      // Discovery reports the device's own memory (GPU, or RAM for a CPU device); a static/tunnelled
+      // worker only reports system RAM through its heartbeat.
+      usableGB: device.freeMemory ? round(device.freeMemory / GB) : info?.totalMemory ? round(info.totalMemory / GB) : null,
+      usableNote: device.freeMemory ? `${device.alias} free memory` : 'RAM',
       online: true
     })
   })
@@ -221,6 +242,8 @@ async function loadPool(workers) {
   }, LOAD_TIMEOUT_MS)
   modelId = await loadModel({
     modelSrc: model.src,
+    // Needed when src is a URL or file path rather than a registry constant.
+    ...(typeof model.src === 'string' ? { modelType: 'llamacpp-completion' } : {}),
     modelConfig: {
       device: 'gpu',
       'rpc-servers': workers.map((w) => w.url).join(','),
@@ -330,7 +353,7 @@ function startHttp() {
         let tokens = 0
         const history = messages.map((m) => ({ role: m.role, content: m.content }))
         // Qwen3 thinks by default; skip it for interactive answers.
-        if (model.key.startsWith('qwen3')) history.unshift({ role: 'system', content: '/no_think' })
+        if (model.noThink) history.unshift({ role: 'system', content: '/no_think' })
         const run = completion({ modelId, history, stream: true, captureThinking: true })
         const stopIfGone = () => aborted && cancel({ requestId: run.requestId }).catch(() => {})
         res.on('close', stopIfGone)
@@ -361,7 +384,7 @@ function startHttp() {
       status.lastTokensPerSecond = round(result.tokensPerSecond)
       status.lastAnswerAt = Date.now()
       status.answers++
-      const poolmind = { tokens_per_second: result.tokensPerSecond, first_token_ms: result.firstTokenMs, laptops: status.members.length, model: model.label }
+      const poolmind = { tokens_per_second: result.tokensPerSecond, first_token_ms: result.firstTokenMs, laptops: status.members.length, names: status.members.map((m) => m.name), model: model.label }
       if (stream) {
         res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', model: model.key, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], poolmind })}\n\n`)
         res.end('data: [DONE]\n\n')
@@ -413,7 +436,8 @@ async function main() {
 
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, async () => {
-    await close().catch(() => {})
+    await Promise.race([close().catch(() => {}), new Promise((r) => setTimeout(r, 3000))])
+    killChildren() // a QVAC worker stuck on a vanished laptop can ignore close()
     process.exit(0)
   })
 }

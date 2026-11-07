@@ -138,7 +138,7 @@ function renderPool(pool) {
     const online = pool.reachable && m.online
     const card = el('div', `member${online ? '' : ' offline'}`)
     card.append(el('div', 'name', `<span class="status-dot"></span>${escapeHtml(String(m.name))}`))
-    const mem = m.freeMemoryGB != null ? `${num(m.freeMemoryGB)} / ${num(m.totalMemoryGB)} GB GPU free` : m.totalMemoryGB ? `${num(m.totalMemoryGB)} GB RAM` : ''
+    const mem = m.usableGB != null ? `≈${num(m.usableGB)} GB usable` : m.freeMemoryGB != null ? `${num(m.freeMemoryGB)} / ${num(m.totalMemoryGB)} GB GPU free` : m.totalMemoryGB ? `${num(m.totalMemoryGB)} GB RAM` : ''
     card.append(el('div', 'sub', `${m.role === 'host' ? 'Pool host' : 'Worker'} · ${escapeHtml(String(m.device ?? ''))}${mem ? ` · ${mem}` : ''}${online ? '' : ' · <b>offline</b>'}`))
     if (m.first != null || m.output) {
       const first = Number(m.first)
@@ -163,28 +163,41 @@ function renderPool(pool) {
 }
 
 function renderFit(host, members) {
-  if (!host?.model || !members.some((m) => m.weight)) {
-    els.poolFit.replaceChildren()
-    return
-  }
-  const size = Number(host.model.sizeGB)
+  const size = Number(host?.model?.sizeGB)
   const total = members.reduce((n, m) => n + (Number(m.weight) || 0), 0)
   if (!Number.isFinite(size) || !(total > 0)) {
     els.poolFit.replaceChildren()
     return
   }
-  const share = (size * (Number(members[0].weight) || 1)) / total
-  const laptop = Number(status?.machine?.ramGB) || 0
-  const scale = Math.max(size, laptop, 8)
-  const row = (label, value, cls, opacity = 1) =>
-    `<span>${label}</span><div class="bar"><div class="${cls}" style="width:${(value / scale) * 100}%;opacity:${opacity}"></div></div><span class="num">${value.toFixed(1)} GB</span>`
+  // Usable memory per laptop: GPU budget where known (Metal / discovered device), else RAM.
+  const rows = members.map((m) => ({
+    name: String(m.name),
+    share: (size * (Number(m.weight) || 0)) / total,
+    usable: Number(m.usableGB) || Number(m.freeMemoryGB) || Number(m.totalMemoryGB) || 0,
+    note: String(m.usableNote || (m.freeMemoryGB != null ? 'GPU free' : 'RAM'))
+  }))
+  const largest = rows.reduce((best, r) => (r.usable > best.usable ? r : best), rows[0])
+  const scale = Math.max(size, ...rows.map((r) => r.usable), 1)
+  const bar = (fill, cls, back = 0) =>
+    `<div class="bar">${back ? `<div class="usable" style="width:${(back / scale) * 100}%"></div>` : ''}<div class="${cls}" style="width:${(fill / scale) * 100}%"></div></div>`
+  const verdict =
+    largest.usable && size > largest.usable
+      ? `Too big for any one laptop here (largest: ${escapeHtml(largest.name)}, ≈${largest.usable.toFixed(1)} GB usable) — it only runs pooled.`
+      : largest.usable
+        ? `${escapeHtml(largest.name)} could hold it alone (≈${largest.usable.toFixed(1)} GB usable); the pool shares the load.`
+        : ''
   els.poolFit.innerHTML = `
-    <div><b>${escapeHtml(String(host.model.label))}</b> weights are <b>${num(size)} GB</b>. Split ${members.length} ways, each laptop holds about <b>${share.toFixed(1)} GB</b> (plus its share of the context cache).</div>
+    <div><b>${escapeHtml(String(host.model.label))}</b>: <b>${num(size)} GB</b> of weights. ${verdict}</div>
     <div class="bars">
-      ${row('Whole model', size, 'model')}
-      ${row('Per laptop in pool', share, 'share')}
-      ${laptop ? row('This laptop’s RAM', laptop, 'model', 0.35) : ''}
-    </div>`
+      <span>Whole model</span>${bar(size, 'model')}<span class="num">${size.toFixed(1)} GB</span>
+      ${rows
+        .map(
+          (r) =>
+            `<span>${escapeHtml(r.name)}</span>${bar(r.share, 'share', r.usable)}<span class="num">${r.share.toFixed(1)} of ${r.usable ? `≈${r.usable.toFixed(1)}` : '?'} GB</span>`
+        )
+        .join('')}
+    </div>
+    <div class="muted small">Green: the weights each laptop holds (plus its share of the context cache). Grey: its usable memory (${rows.map((r) => `${escapeHtml(r.name)}: ${escapeHtml(r.note)}`).join('; ')}).</div>`
 }
 
 // ---------- captions ----------

@@ -173,7 +173,9 @@ textarea:focus, select:focus, button:focus-visible { outline: 2px solid var(--ac
 .fit { margin-top: 14px; font-size: 13.5px; }
 .fit .bars { display: grid; grid-template-columns: auto 1fr auto; gap: 6px 10px; align-items: center; margin-top: 8px; }
 .fit .bar { height: 10px; border-radius: 5px; background: var(--line); overflow: hidden; }
-.fit .bar > div { height: 100%; border-radius: 5px; }
+.fit .bar { position: relative; }
+.fit .bar > div { position: absolute; left: 0; top: 0; height: 100%; border-radius: 5px; }
+.fit .bar .usable { background: var(--muted); opacity: 0.35; }
 .fit .bar .model { background: var(--deep); }
 .fit .bar .share { background: var(--accent); }
 .fit .num { font-family: var(--mono); font-size: 12.5px; color: var(--muted); text-align: right; }
