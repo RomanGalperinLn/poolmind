@@ -32,7 +32,9 @@ const status = {
   lastAnswerAt: null,
   answers: 0,
   readySince: null,
-  hostRamGB: round(os.totalmem() / GB)
+  hostRamGB: round(os.totalmem() / GB),
+  // How layer activations travel between laptops (shown in the UI).
+  transport: process.env.POOL_TRANSPORT || (config.servers.length ? 'LAN TCP' : 'LAN TCP · found via Hyperswarm')
 }
 let modelId = null
 

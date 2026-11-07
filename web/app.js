@@ -98,7 +98,7 @@ function renderPool(pool) {
   els.poolState.textContent = { ready: 'Ready', loading: 'Loading', discovering: 'Finding laptops', starting: 'Starting', down: 'Down', unreachable: 'Unreachable' }[stateName] ?? stateName
   els.poolState.className = `pill ${stateName}`
   els.poolMessage.textContent = ready
-    ? `${host.message}${host.lastTokensPerSecond ? ` · last answer ${host.lastTokensPerSecond} tok/s` : ''}`
+    ? `${host.message} · ${host.transport}${host.lastTokensPerSecond ? ` · last answer ${host.lastTokensPerSecond} tok/s` : ''}`
     : pool.error || host?.message || ''
 
   // Deep button tells you where the answer will come from before you press it.

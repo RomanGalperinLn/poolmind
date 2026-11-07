@@ -28,6 +28,11 @@ const announce = !args.includes('--no-announce')
 const device = arg('--device') || process.env.WORKER_DEVICE || (process.platform === 'darwin' ? 'MTL0' : 'Vulkan0')
 const loopback = host === '127.0.0.1' || host === 'localhost'
 
+if (announce && loopback) {
+  console.error('✖ Announcing needs a private LAN address (QVAC refuses to advertise 127.0.0.1). Use --no-announce for local tests.')
+  process.exit(1)
+}
+
 if (!host) {
   console.error('✖ No private LAN address found. Join the team hotspot or pass --host <ip>.')
   process.exit(1)

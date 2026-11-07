@@ -17,7 +17,8 @@
   "type": "module",
   "dependencies": {
     "@qvac/sdk": "^0.23.0",
-    "express": "^5.3.0"
+    "express": "^5.3.0",
+    "hypertele": "^1.1.4"
   },
   "engines": {
     "node": ">=22"
