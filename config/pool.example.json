@@ -6,7 +6,7 @@
   "hostDevice": "MTL0",
   "minWorkers": 1,
   "discoveryTimeoutMs": 5000,
-  "split": [2, 1],
+  "split": "auto",
   "ctxSize": 4096,
   "workerNames": {},
   "servers": []

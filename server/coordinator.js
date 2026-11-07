@@ -10,6 +10,7 @@ import path from 'node:path'
 import express from 'express'
 import { discoverRpcServers, getRpcDeviceMap, loadModel, completion, cancel, close, subscribeServerLogs, VERBOSITY } from '@qvac/sdk'
 import { loadPoolConfig, apiToken, isPrivateIPv4, usingPlaceholderTopic } from './poolConfig.js'
+import { usableMemory } from './devices.js'
 import { poolModel } from './models.js'
 
 const EXIT_RESTART = 75
@@ -80,14 +81,9 @@ function setState(state, message) {
   if (changed) console.log(`[pool] ${state}: ${message}`)
 }
 
-/**
- * Memory this laptop can give the model. On Apple Silicon the GPU may only wire part of unified
- * memory by default (about 2/3 up to 32 GB, 3/4 above; raise with `sudo sysctl iogpu.wired_limit_mb`).
- */
+/** Memory this laptop can give the model (GPU budget on a Mac, VRAM with CUDA, RAM on CPU). */
 function hostUsable() {
-  const ram = os.totalmem() / GB
-  if (process.platform === 'darwin') return { usableGB: round(ram * (ram <= 32 ? 2 / 3 : 3 / 4)), usableNote: 'macOS default GPU budget' }
-  return { usableGB: round(ram), usableNote: 'RAM' }
+  return usableMemory(config.hostDevice)
 }
 
 /** host:port from a server url such as "192.168.1.5:50052" or "tcp://192.168.1.5:50052". */
@@ -241,8 +237,10 @@ function describeMembers(workers, weights) {
       freeMemoryGB: device.freeMemory ? round(device.freeMemory / GB) : null,
       // Discovery reports the device's own memory (GPU, or RAM for a CPU device); a static/tunnelled
       // worker only reports system RAM through its heartbeat.
-      usableGB: device.freeMemory ? round(device.freeMemory / GB) : info?.totalMemory ? round(info.totalMemory / GB) : null,
-      usableNote: device.freeMemory ? `${device.alias} free memory` : 'RAM',
+      // Prefer the worker's own estimate (GPU budget / VRAM / RAM, from its heartbeat), then what
+      // discovery reports for the device, then raw RAM.
+      usableGB: info?.usableGB ?? (device.freeMemory ? round(device.freeMemory / GB) : info?.totalMemory ? round(info.totalMemory / GB) : null),
+      usableNote: info?.usableNote ?? (device.freeMemory ? `${device.alias} free memory` : 'RAM'),
       online: true
     })
   })
@@ -267,13 +265,19 @@ async function loadPool(workers) {
       return `RPC${d.index ?? 0}[${host}:${port}]`
     })
   ]
+  // "auto": each laptop gets layers in proportion to the memory it can give (works for any mix of
+  // Macs and PCs, and for laptops that join later). An array gives fixed weights in device order.
   const configuredSplit = Array.isArray(config.split) && config.split.length === devices.length
-  const weights = configuredSplit ? config.split : devices.map(() => 1)
+  const usable = describeMembers(workers, null).map((m) => Number(m.usableGB) || 0)
+  const auto = config.split === 'auto' && usable.length === devices.length && usable.every((u) => u > 0)
+  const weights = configuredSplit ? config.split : auto ? usable.map((u) => round(u)) : devices.map(() => 1)
   console.log(
     `[pool] split over ${devices.join(', ')}: ${
       configuredSplit
         ? `config split ${weights.join(':')}`
-        : `equal weights${Array.isArray(config.split) ? ` (config split ${config.split.join(':')} is for ${config.split.length} devices, not ${devices.length})` : ''}`
+        : auto
+          ? `auto by usable memory ${weights.map((w) => `${w} GB`).join(' : ')}`
+          : `equal weights${Array.isArray(config.split) ? ` (config split ${config.split.join(':')} is for ${config.split.length} devices, not ${devices.length})` : config.split === 'auto' ? ' (some laptops did not report usable memory)' : ''}`
     }`
   )
   status.members = describeMembers(workers, weights)

@@ -17,6 +17,7 @@
 // Anyone can still force a device with --device / WORKER_DEVICE (or POOL_HOST_DEVICE on the host).
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -112,4 +113,29 @@ function findCublas() {
   if (ldDirs.some((dir) => fs.existsSync(path.join(dir, lib)))) return { found: true }
   if (run('ldconfig', ['-p'])?.includes(lib) || run('/sbin/ldconfig', ['-p'])?.includes(lib)) return { found: true }
   return { found: false, missing: `${lib} was not found: install the CUDA ${CUDA_MAJOR} runtime / cuBLAS or add it to LD_LIBRARY_PATH` }
+}
+
+/**
+ * Memory this laptop can give its slice of the model, for the dashboard and the "auto" split.
+ * - Apple Silicon (MTL*): the GPU may only wire part of unified memory by default, about 2/3 up to
+ *   32 GB and 3/4 above (raise with `sudo sysctl iogpu.wired_limit_mb=<MB>`).
+ * - CUDA: the GPU's VRAM from nvidia-smi.
+ * - CPU: RAM minus ~4 GB for the OS and the app.
+ * @returns {{usableGB: number, usableNote: string}}
+ */
+export function usableMemory(device) {
+  const ramGB = os.totalmem() / 1024 ** 3
+  const round = (n) => Math.round(n * 10) / 10
+  if (/^MTL/.test(device)) return { usableGB: round(ramGB * (ramGB <= 32 ? 2 / 3 : 3 / 4)), usableNote: 'macOS default GPU budget' }
+  if (/^CUDA/.test(device)) {
+    try {
+      const mib = execFileSync('nvidia-smi', ['--query-gpu=memory.total', '--format=csv,noheader,nounits'], { encoding: 'utf8', timeout: 4000 })
+      const index = Number(device.replace(/\D/g, '') || 0)
+      const value = Number(mib.trim().split('\n')[index])
+      if (value > 0) return { usableGB: round(value / 1024), usableNote: 'GPU VRAM' }
+    } catch {
+      // fall through to RAM
+    }
+  }
+  return { usableGB: round(Math.max(ramGB - 4, ramGB / 2)), usableNote: 'RAM minus ~4 GB for the OS' }
 }

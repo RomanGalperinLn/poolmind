@@ -11,7 +11,7 @@ import os from 'node:os'
 import { startRpcServer, stopRpcServer, close, heartbeat } from '@qvac/sdk'
 import { setGlobalConsoleOutput, setGlobalLogLevel } from '@qvac/sdk/logging'
 import { loadPoolConfig, lanAddress, usingPlaceholderTopic } from '../server/poolConfig.js'
-import { detectGpuDevice } from '../server/devices.js'
+import { detectGpuDevice, usableMemory } from '../server/devices.js'
 
 const args = process.argv.slice(2)
 const arg = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined)
@@ -94,7 +94,7 @@ function startHeartbeat() {
     .createServer((req, res) => {
       if (req.url !== '/health') return res.writeHead(404).end()
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ ok: true, name, device, rpcUrl: server.url, totalMemory: os.totalmem(), uptimeMs: Date.now() - startedAt }))
+      res.end(JSON.stringify({ ok: true, name, device, ...usableMemory(device), rpcUrl: server.url, totalMemory: os.totalmem(), uptimeMs: Date.now() - startedAt }))
     })
     .on('error', (error) => {
       console.error(`✖ Heartbeat port ${port + 1} unavailable (${error.code}). Pick another --port.`)
