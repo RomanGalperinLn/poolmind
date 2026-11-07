@@ -5,7 +5,7 @@
 set -u
 cd "$(dirname "$0")/.."
 while true; do
-  node server/pool-host.js
+  node --env-file-if-exists=.env server/pool-host.js
   code=$?
   if [ "$code" -ne 75 ]; then
     echo "[pool] host exited with code $code — not restarting"

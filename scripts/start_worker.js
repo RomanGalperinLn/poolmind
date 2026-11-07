@@ -8,7 +8,7 @@ import http from 'node:http'
 import os from 'node:os'
 import { startRpcServer, stopRpcServer, close, heartbeat } from '@qvac/sdk'
 import { setGlobalConsoleOutput, setGlobalLogLevel } from '@qvac/sdk/logging'
-import { loadPoolConfig, lanAddress } from '../server/poolConfig.js'
+import { loadPoolConfig, lanAddress, usingPlaceholderTopic } from '../server/poolConfig.js'
 
 const args = process.argv.slice(2)
 const arg = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined)
@@ -27,6 +27,11 @@ const announce = !args.includes('--no-announce')
 // placed there abort the worker (BLAS cannot run ops such as RMS_NORM).
 const device = arg('--device') || process.env.WORKER_DEVICE || (process.platform === 'darwin' ? 'MTL0' : 'Vulkan0')
 const loopback = host === '127.0.0.1' || host === 'localhost'
+
+if (announce && usingPlaceholderTopic(config)) {
+  console.error('✖ Refusing to announce on the example topic: anyone could find this worker. Set POOL_SECRET in .env or a unique "topic" in config/pool.json.')
+  process.exit(1)
+}
 
 if (announce && loopback) {
   console.error('✖ Announcing needs a private LAN address (QVAC refuses to advertise 127.0.0.1). Use --no-announce for local tests.')
@@ -71,6 +76,10 @@ function startHeartbeat() {
       if (req.url !== '/health') return res.writeHead(404).end()
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ ok: true, name, rpcUrl: server.url, totalMemory: os.totalmem(), uptimeMs: Date.now() - startedAt }))
+    })
+    .on('error', (error) => {
+      console.error(`✖ Heartbeat port ${port + 1} unavailable (${error.code}). Pick another --port.`)
+      process.exit(1)
     })
     .listen(port + 1, host, () => console.log(`  heartbeat on http://${host}:${port + 1}/health as "${name}"`))
 }

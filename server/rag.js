@@ -56,7 +56,14 @@ export async function contextFor(question) {
     const picked = takeLatestWithin(WHOLE_TRANSCRIPT_CHARS)
     return { text: format(picked), used: picked.map((s) => s.id), method: 'whole' }
   }
-  const [qvec] = await embedTexts([question])
+  let qvec
+  try {
+    ;[qvec] = await embedTexts([question])
+  } catch (error) {
+    console.error('question embedding failed, using latest transcript instead:', error.message)
+    const picked = takeLatestWithin(WHOLE_TRANSCRIPT_CHARS)
+    return { text: format(picked), used: picked.map((s) => s.id), method: 'whole' }
+  }
   const scored = segments.filter((s) => s.vec).map((s) => ({ s, score: cosine(qvec, s.vec) }))
   scored.sort((a, b) => b.score - a.score)
   const picked = new Set(scored.slice(0, TOP_K).map((x) => x.s))

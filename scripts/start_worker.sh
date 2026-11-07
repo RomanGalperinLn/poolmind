@@ -4,7 +4,7 @@
 set -u
 cd "$(dirname "$0")/.."
 while true; do
-  node scripts/start_worker.js "$@"
+  node --env-file-if-exists=.env scripts/start_worker.js "$@"
   code=$?
   if [ "$code" -ne 70 ]; then exit "$code"; fi
   echo "[worker] restarting in 2 s…"

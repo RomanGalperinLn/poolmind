@@ -1,11 +1,17 @@
 // Client side of the pool, used by every laptop's app: polls the pool host's status and
 // streams Deep answers from its OpenAI-compatible endpoint, with hard timeouts.
-import { loadPoolConfig } from './poolConfig.js'
+import { loadPoolConfig, apiToken } from './poolConfig.js'
 
 const { poolUrl } = loadPoolConfig()
 const POLL_MS = 2000
 const FIRST_TOKEN_MS = Number(process.env.POOL_FIRST_TOKEN_MS || 15000)
-const TOTAL_MS = Number(process.env.POOL_TOTAL_MS || 90000)
+const TOTAL_MS = Number(process.env.POOL_TOTAL_MS || 150000)
+// After a failed Deep request, stay on the local model for a while instead of waiting
+// out the first-token timeout again on every question.
+const COOLDOWN_MS = 30000
+const authHeaders = apiToken() ? { Authorization: `Bearer ${apiToken()}` } : {}
+let cooldownUntil = 0
+let lastFailure = null
 
 const health = { url: poolUrl, reachable: false, host: null, checkedAt: null, error: 'not checked yet', downSince: null }
 
@@ -14,26 +20,36 @@ export function poolSnapshot() {
 }
 
 export function isReady() {
-  return health.reachable && health.host?.state === 'ready'
+  return health.reachable && health.host?.state === 'ready' && Date.now() >= cooldownUntil
 }
 
-export function markDown(reason) {
+function setUnreachable(reason) {
   health.reachable = false
   health.error = reason
   health.downSince ??= Date.now()
 }
 
+/** A Deep request failed: fall back locally and stay there for COOLDOWN_MS. */
+export function markDown(reason) {
+  health.reachable = false
+  health.error = reason
+  health.downSince ??= Date.now()
+  cooldownUntil = Date.now() + COOLDOWN_MS
+  lastFailure = reason
+}
+
 async function poll() {
   try {
-    const res = await fetch(`${poolUrl}/pool/status`, { signal: AbortSignal.timeout(1500) })
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const res = await fetch(`${poolUrl}/pool/status`, { headers: authHeaders, signal: AbortSignal.timeout(1500) })
+    if (!res.ok) throw new Error(res.status === 401 ? 'pool rejected our token: POOL_SECRET differs from the pool host' : `HTTP ${res.status}`)
     health.host = await res.json()
     health.reachable = true
-    health.error = health.host.state === 'ready' ? null : health.host.message
+    const cooling = Date.now() < cooldownUntil
+    health.error = health.host.state !== 'ready' ? health.host.message : cooling ? `last pool answer failed (${lastFailure}); retrying in ${Math.ceil((cooldownUntil - Date.now()) / 1000)} s` : null
     if (health.host.state === 'ready') health.downSince = null
     else health.downSince ??= Date.now()
   } catch (error) {
-    markDown(error.name === 'TimeoutError' ? 'Pool host not responding' : `Pool host unreachable (${error.cause?.code || error.message})`)
+    setUnreachable(error.name === 'TimeoutError' ? 'Pool host not responding' : `Pool host unreachable (${error.cause?.code || error.message})`)
   }
   health.checkedAt = Date.now()
 }
@@ -60,7 +76,7 @@ export async function poolComplete(messages, onToken) {
   try {
     const res = await fetch(`${poolUrl}/v1/chat/completions`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ model: 'pool', stream: true, messages }),
       signal: controller.signal
     })

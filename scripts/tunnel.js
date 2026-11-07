@@ -34,8 +34,8 @@ const [role, ...rest] = process.argv.slice(2)
 const flag = (name, fallback) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : fallback)
 const names = rest.filter((a, i) => !a.startsWith('--') && !rest[i - 1]?.startsWith('--'))
 const secret = process.env.POOL_SECRET
-if (!secret || secret.length < 16) {
-  console.error('✖ Set POOL_SECRET (at least 16 characters, same on every pool laptop) in .env or the environment.')
+if (!secret || secret.length < 32) {
+  console.error('✖ Set POOL_SECRET (at least 32 random characters, e.g. `openssl rand -hex 24`, same on every pool laptop) in .env or the environment.')
   process.exit(1)
 }
 if (!['worker', 'host'].includes(role) || !names.length) {

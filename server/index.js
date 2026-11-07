@@ -17,6 +17,14 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 const app = express()
 app.use(express.json({ limit: '1mb' }))
+// Block other websites open in the same browser from driving this API (CSRF / DNS rebinding).
+app.use((req, res, next) => {
+  const hostOk = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(req.get('host') || '') || HOST !== '127.0.0.1'
+  const origin = req.get('origin')
+  const originOk = !origin || origin === `http://${req.get('host')}`
+  if (!hostOk || (req.method !== 'GET' && !originOk)) return res.status(403).json({ error: 'forbidden origin' })
+  next()
+})
 app.use(express.static(path.join(root, 'web')))
 
 // ---- Server-sent events: captions, translations, status --------------------------------
@@ -53,7 +61,7 @@ const translationState = { lang: targetLang, state: 'idle', error: null }
 
 function statusPayload() {
   return {
-    local: { ...loadState, llm: loadState.llm, models: { llm: localModelLabel, stt: STT.label, embedder: EMBEDDER.label } },
+    local: { ...loadState, models: { llm: localModelLabel, stt: STT.label, embedder: EMBEDDER.label } },
     pool: poolSnapshot(),
     internet,
     translation: translationState,
@@ -81,8 +89,8 @@ app.post('/api/audio', express.raw({ type: 'application/octet-stream', limit: '2
   if (!req.body?.length || req.body.length % 4 !== 0) return res.status(400).json({ error: 'expected float32 PCM' })
   try {
     const { text, ms } = await transcribePcm(req.body)
-    // Whisper emits markers like [BLANK_AUDIO] or (music) for non-speech.
-    const clean = text.replace(/\[[^\]]*\]|\([^)]*\)/g, '').trim()
+    // Whisper emits markers like [BLANK_AUDIO] or (music) for non-speech; keep real parentheticals.
+    const clean = text.replace(/\[[^\]]*\]/g, '').replace(/\((?:music|applause|laughter|silence|inaudible|noise|coughs?|background[^)]*)\)/gi, '').trim()
     if (!clean) return res.json({ ok: true, text: '', ms })
     const segment = addSegment(clean)
     broadcast({ type: 'caption', segment: { id: segment.id, t: segment.t, text: segment.text }, ms, audioSeconds: req.body.length / 4 / 16000 })
@@ -98,7 +106,7 @@ app.post('/api/audio', express.raw({ type: 'application/octet-stream', limit: '2
 app.post('/api/notes', async (req, res) => {
   const text = String(req.body?.text || '').trim()
   if (!text) return res.status(400).json({ error: 'text required' })
-  const sentences = text.match(/[^.!?\n]+[.!?]?/g)?.map((s) => s.trim()).filter(Boolean) ?? [text]
+  const sentences = (text.match(/[^.!?\n]+[.!?]?/g)?.map((s) => s.trim()).filter(Boolean) ?? [text]).flatMap((s) => s.match(/.{1,300}(\s|$)/gs) ?? [s])
   const chunks = []
   for (const sentence of sentences) {
     const last = chunks[chunks.length - 1]
@@ -137,7 +145,7 @@ app.post('/api/lang', async (req, res) => {
 
 // ---- Questions ---------------------------------------------------------------------
 app.post('/api/ask', async (req, res) => {
-  const question = String(req.body?.question || '').trim()
+  const question = String(req.body?.question || '').trim().slice(0, 1500) // must fit the 4k local context with the transcript
   const mode = req.body?.mode === 'deep' ? 'deep' : 'quick'
   if (!question) return res.status(400).json({ error: 'question required' })
   res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' })

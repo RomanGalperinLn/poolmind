@@ -7,12 +7,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import express from 'express'
-import { discoverRpcServers, getRpcDeviceMap, loadModel, completion, close } from '@qvac/sdk'
-import { loadPoolConfig } from './poolConfig.js'
+import { discoverRpcServers, getRpcDeviceMap, loadModel, completion, cancel, close } from '@qvac/sdk'
+import { loadPoolConfig, apiToken, isPrivateIPv4, usingPlaceholderTopic } from './poolConfig.js'
 import { poolModel } from './models.js'
 
 const EXIT_RESTART = 75
 const STALL_MS = Number(process.env.POOL_STALL_MS || 30000)
+const LOAD_TIMEOUT_MS = Number(process.env.POOL_LOAD_TIMEOUT_MS || 10 * 60 * 1000)
+const MISSES_BEFORE_LOST = 3
+const MAX_PROMPT_CHARS = 24000
 
 function stalled() {
   setState('down', `No tokens for ${STALL_MS / 1000} s — a worker probably dropped; restarting`)
@@ -60,7 +63,7 @@ function endpointOf(url) {
  * the server serves one client at a time, so probes pile up in its backlog while we are connected.)
  * @returns {Promise<{name: string, totalMemory: number} | null>}
  */
-async function heartbeat(url, timeoutMs = 1500) {
+async function heartbeat(url, timeoutMs = 2500) {
   const { host, port } = endpointOf(url)
   try {
     const res = await fetch(`http://${host}:${port + 1}/health`, { signal: AbortSignal.timeout(timeoutMs) })
@@ -74,7 +77,7 @@ async function heartbeat(url, timeoutMs = 1500) {
  * Which layers each device holds, mirroring llama.cpp's layer split: n_layer blocks plus the
  * output layer are assigned by cumulative tensor-split fraction (upper_bound on il / (n_layer + 1)).
  */
-export function layerRanges(nLayers, weights) {
+function layerRanges(nLayers, weights) {
   const total = weights.reduce((a, b) => a + b, 0)
   const cumulative = []
   let acc = 0
@@ -119,7 +122,12 @@ async function discoverWorkers() {
       found = config.servers.map((url) => ({ url, static: true, rdmaAvailable: false, devices: [{ index: 0, freeMemory: 0, totalMemory: 0 }] }))
     } else {
       if (attempt === 1) setState('discovering', `Looking for worker laptops on the Hyperswarm topic`)
-      found = await discoverRpcServers({ topic: config.topic, timeoutMs: config.discoveryTimeoutMs })
+      // Anyone can announce on a topic, so only accept workers on private addresses.
+      found = (await discoverRpcServers({ topic: config.topic, timeoutMs: config.discoveryTimeoutMs })).filter((c) => {
+        const ok = isPrivateIPv4(endpointOf(c.url).host)
+        if (!ok) console.warn(`[pool] ignoring announced worker on non-private address ${c.url}`)
+        return ok
+      })
     }
     const alive = []
     for (const candidate of found) {
@@ -191,6 +199,10 @@ async function loadPool(workers) {
   status.split = { devices, weights }
   setState('loading', `Loading ${model.label} across ${status.members.length} laptops`)
   const started = Date.now()
+  const loadTimer = setTimeout(() => {
+    setState('down', `Model load took longer than ${LOAD_TIMEOUT_MS / 60000} min — restarting`)
+    process.exit(EXIT_RESTART)
+  }, LOAD_TIMEOUT_MS)
   modelId = await loadModel({
     modelSrc: model.src,
     modelConfig: {
@@ -201,26 +213,58 @@ async function loadPool(workers) {
       'tensor-split': weights.join(','),
       gpu_layers: 999,
       ctx_size: config.ctxSize,
-      predict: 900 // cap answer length so one question cannot hold the shared pool for minutes
+      predict: 700 // cap answer length so one question cannot hold the shared pool for minutes
     }
   })
+  clearTimeout(loadTimer)
   status.readySince = Date.now()
-  saveKnownWorkers(status.members)
+  try {
+    saveKnownWorkers(status.members)
+  } catch (error) {
+    console.warn('[pool] could not save known workers:', error.message)
+  }
   setState('ready', `${model.label} split across ${status.members.length} laptops (loaded in ${((Date.now() - started) / 1000).toFixed(0)} s)`)
 }
 
+/** Heartbeat every worker; a worker is lost after MISSES_BEFORE_LOST misses in a row. Runs during loading too. */
 function watchWorkers() {
+  const misses = new Map()
+  let running = false
   setInterval(async () => {
-    for (const member of status.members) {
-      if (member.role !== 'worker') continue
-      member.online = Boolean(await heartbeat(member.url))
-    }
-    const lost = status.members.filter((m) => !m.online)
-    if (status.state === 'ready' && lost.length) {
-      setState('down', `Lost ${lost.map((m) => m.name).join(', ')} — restarting pool with the remaining laptops`)
-      setTimeout(() => process.exit(EXIT_RESTART), 1500)
+    if (running) return // a slow tick (e.g. over the tunnel) must not overlap the next one
+    running = true
+    try {
+      await Promise.all(
+        status.members
+          .filter((m) => m.role === 'worker')
+          .map(async (member) => {
+            const ok = Boolean(await heartbeat(member.url))
+            misses.set(member.url, ok ? 0 : (misses.get(member.url) ?? 0) + 1)
+            member.online = misses.get(member.url) < MISSES_BEFORE_LOST
+          })
+      )
+      const lost = status.members.filter((m) => !m.online)
+      if ((status.state === 'ready' || status.state === 'loading') && lost.length) {
+        setState('down', `Lost ${lost.map((m) => m.name).join(', ')} — restarting the pool host`)
+        setTimeout(() => process.exit(EXIT_RESTART), 1500)
+      }
+    } finally {
+      running = false
     }
   }, 2000).unref()
+}
+
+/** @returns {string | null} error message, or null when the messages are usable */
+function validateMessages(messages) {
+  if (!Array.isArray(messages) || !messages.length || messages.length > 50) return 'messages must be a non-empty array'
+  let chars = 0
+  for (const m of messages) {
+    if (!m || typeof m !== 'object' || !['system', 'user', 'assistant'].includes(m.role) || typeof m.content !== 'string') {
+      return 'each message needs a role (system/user/assistant) and string content'
+    }
+    chars += m.content.length
+  }
+  return chars > MAX_PROMPT_CHARS ? `prompt too long (${chars} > ${MAX_PROMPT_CHARS} chars)` : null
 }
 
 // One generation at a time: the pipeline is shared by every client laptop.
@@ -234,8 +278,11 @@ function runSerial(task) {
 function startHttp() {
   const app = express()
   app.use(express.json({ limit: '2mb' }))
-  app.use((_req, res, next) => {
-    res.set('Access-Control-Allow-Origin', '*')
+  // With POOL_SECRET set, only laptops that know it can use or inspect the pool.
+  const token = apiToken()
+  if (!token) console.warn('[pool] ⚠ POOL_SECRET not set: anyone on this network can use the pool endpoint')
+  app.use((req, res, next) => {
+    if (token && req.get('authorization') !== `Bearer ${token}`) return res.status(401).json({ error: { message: 'missing or wrong pool token (check POOL_SECRET)' } })
     next()
   })
 
@@ -245,7 +292,8 @@ function startHttp() {
   app.post('/v1/chat/completions', async (req, res) => {
     if (status.state !== 'ready') return res.status(503).json({ error: { message: `Pool not ready: ${status.message}` } })
     const messages = req.body?.messages
-    if (!Array.isArray(messages) || !messages.length) return res.status(400).json({ error: { message: 'messages required' } })
+    const invalid = validateMessages(messages)
+    if (invalid) return res.status(400).json({ error: { message: invalid } })
     const stream = req.body.stream === true
     const id = `chatcmpl-${Date.now()}`
     const chunk = (delta, extra = {}) =>
@@ -260,13 +308,16 @@ function startHttp() {
 
     try {
       const result = await runSerial(async () => {
+        if (aborted) return null // the client gave up while queued; don't spend the pool on it
         const started = Date.now()
         let firstTokenMs = null
         let tokens = 0
-        const history = messages.map((m) => ({ role: m.role, content: String(m.content) }))
+        const history = messages.map((m) => ({ role: m.role, content: m.content }))
         // Qwen3 thinks by default; skip it for interactive answers.
         if (model.key.startsWith('qwen3')) history.unshift({ role: 'system', content: '/no_think' })
         const run = completion({ modelId, history, stream: true, captureThinking: true })
+        const stopIfGone = () => aborted && cancel({ requestId: run.requestId }).catch(() => {})
+        res.on('close', stopIfGone)
         // A worker that vanishes mid-answer can leave the RPC pipeline blocked rather than erroring.
         // If nothing arrives for STALL_MS, restart the host; the client app falls back to local.
         let watchdog = setTimeout(stalled, STALL_MS)
@@ -279,6 +330,8 @@ function startHttp() {
           if (stream) res.write(chunk({ content: event.text }))
         }
         clearTimeout(watchdog)
+        res.off('close', stopIfGone)
+        if (aborted) return null
         const final = await run.final
         const seconds = (Date.now() - started) / 1000
         return {
@@ -288,6 +341,7 @@ function startHttp() {
           ms: Date.now() - started
         }
       })
+      if (!result) return // client disconnected; nothing to send
       status.lastTokensPerSecond = round(result.tokensPerSecond)
       status.lastAnswerAt = Date.now()
       status.answers++
@@ -299,11 +353,16 @@ function startHttp() {
         res.json({ id, object: 'chat.completion', model: model.key, choices: [{ index: 0, message: { role: 'assistant', content: result.text }, finish_reason: 'stop' }], poolmind })
       }
     } catch (error) {
+      if (error?.name === 'InferenceCancelledError') return
       console.error('[pool] generation failed:', error)
-      setState('down', `Generation failed: ${error.message}`)
       if (stream) res.end(`data: ${JSON.stringify({ error: { message: error.message } })}\n\n`)
       else res.status(500).json({ error: { message: error.message } })
-      setTimeout(() => process.exit(EXIT_RESTART), 500)
+      // A dead QVAC worker or broken RPC link means the loaded model is unusable: restart and reload.
+      // Anything else (e.g. a prompt that does not fit the context) leaves the pool healthy.
+      if (/worker|rpc|crash|abort|connection|socket/i.test(`${error?.name} ${error?.message}`)) {
+        setState('down', `Generation failed: ${error.message}`)
+        setTimeout(() => process.exit(EXIT_RESTART), 500)
+      }
     }
   })
 
@@ -313,11 +372,15 @@ function startHttp() {
 }
 
 async function main() {
+  if (!config.servers.length && usingPlaceholderTopic(config)) {
+    console.error('✖ Refusing to discover workers on the example topic: anyone could join it. Set POOL_SECRET or a unique "topic" in config/pool.json.')
+    process.exit(1)
+  }
   startHttp()
   try {
     const workers = await discoverWorkers()
-    await loadPool(workers)
     watchWorkers()
+    await loadPool(workers)
   } catch (error) {
     console.error('[pool] failed:', error)
     setState('down', error.message)

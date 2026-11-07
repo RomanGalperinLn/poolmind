@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -11,7 +12,7 @@ export function loadPoolConfig() {
   const file = fs.existsSync(custom) ? custom : example
   const config = JSON.parse(fs.readFileSync(file, 'utf8'))
   return {
-    topic: process.env.POOL_TOPIC || config.topic,
+    topic: process.env.POOL_TOPIC || topicFrom(config.topic),
     poolUrl: process.env.POOL_URL || config.poolUrl || 'http://127.0.0.1:8080',
     hostPort: Number(process.env.POOL_PORT || config.hostPort || 8080),
     hostName: config.hostName || os.hostname().replace(/\.local$/, ''),
@@ -40,4 +41,27 @@ export function lanAddress() {
     }
   }
   return null
+}
+
+const PLACEHOLDER = 'change-me'
+
+/** The example topic is public; with a team secret, derive a private one instead. */
+function topicFrom(configured) {
+  const secret = process.env.POOL_SECRET
+  if (configured?.includes(PLACEHOLDER) && secret) return `poolmind-${crypto.createHash('sha256').update(`topic:${secret}`).digest('hex').slice(0, 24)}`
+  return configured
+}
+
+export function usingPlaceholderTopic(config) {
+  return !config.topic || config.topic.includes(PLACEHOLDER)
+}
+
+/** Bearer token for the pool host's HTTP API, derived from POOL_SECRET (null when unset). */
+export function apiToken() {
+  const secret = process.env.POOL_SECRET
+  return secret ? crypto.createHash('sha256').update(`api:${secret}`).digest('hex') : null
+}
+
+export function isPrivateIPv4(host) {
+  return /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.)/.test(host)
 }
