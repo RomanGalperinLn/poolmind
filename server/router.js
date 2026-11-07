@@ -19,7 +19,7 @@ function buildMessages(history, question, mode) {
   return [{ role: 'system', content: SYSTEM[mode] }, ...turns, { role: 'user', content: question }]
 }
 
-/** "Pool · MacBook + Windows · Qwen3 30B" for small pools, "Pool · 5 laptops · …" for big ones. */
+/** "Pool · Laptop 1 + Laptop 2 · Qwen3 30B" for small pools, "Pool · 5 laptops · …" for big ones. */
 function poolLabel(names, model) {
   const who = names.length <= 3 ? names.join(' + ') : `${names.length} laptops`
   return `Pool · ${who} · ${model}`

@@ -1,5 +1,5 @@
 // PoolMind app (runs on every laptop): chat UI, pool dashboard API, Quick/Deep router.
-// Deep answers come from the pool coordinator (server/coordinator.js on the MacBook);
+// Deep answers come from the pool coordinator (server/coordinator.js on Laptop 1);
 // Quick answers and the fallback come from this laptop's QVAC model.
 import net from 'node:net'
 import path from 'node:path'

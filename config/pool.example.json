@@ -2,7 +2,7 @@
   "topic": "poolmind-greatunihack-2026-change-me",
   "poolUrl": "http://127.0.0.1:8080",
   "hostPort": 8080,
-  "hostName": "MacBook",
+  "hostName": "Laptop 1",
   "hostDevice": "MTL0",
   "minWorkers": 1,
   "discoveryTimeoutMs": 5000,

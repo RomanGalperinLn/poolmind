@@ -1,7 +1,7 @@
 // Downloads (via QVAC's P2P model registry) and caches the models PoolMind needs,
 // so Quick mode runs with Wi-Fi off afterwards.
 //   npm run setup                                    # the QVAC local model (every laptop)
-//   npm run setup -- --pool                          # also the pool model (pool host only, i.e. the MacBook)
+//   npm run setup -- --pool                          # also the pool model (pool host only, i.e. Laptop 1)
 //   POOL_MODEL=qwen2.5-14b npm run setup -- --pool   # the backup pool model
 //   Windows: .\scripts\setup_models.ps1
 import { loadModel, unloadModel, downloadAsset, close } from '@qvac/sdk'
