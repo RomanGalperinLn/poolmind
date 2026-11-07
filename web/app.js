@@ -141,7 +141,8 @@ function setPill(state) {
   const key = Object.hasOwn(STATE_LABELS, state) ? state : 'unknown'
   els.poolState.textContent = STATE_LABELS[key] ?? String(state ?? 'Unknown')
   els.poolState.className = `pill ${key}`
-  els.poolHeadline.textContent = STATE_HEADLINES[key]
+  // role="status": only touch it when the state changes, or screen readers re-announce every poll
+  if (els.poolHeadline.textContent !== STATE_HEADLINES[key]) els.poolHeadline.textContent = STATE_HEADLINES[key]
   els.dash.dataset.tone = STATE_TONES[key]
 }
 

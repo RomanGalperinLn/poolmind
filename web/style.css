@@ -412,11 +412,11 @@ kbd {
   .fineprint { display: none; }
 }
 @media (max-width: 480px) {
-  .topbar { flex-wrap: nowrap; gap: 8px; padding: 10px 14px; }
+  .topbar { flex-wrap: wrap; gap: 8px; padding: 10px 14px; }
   .mark { width: 26px; height: 26px; }
   .brand { gap: 8px; }
   .brand h1 { font-size: 16px; }
-  .badges { flex-wrap: nowrap; gap: 5px; }
+  .badges { flex-wrap: wrap; gap: 5px; }
   .badge { font-size: 11px; padding: 3px 8px; gap: 5px; }
   .badge.offline::before { width: 6px; height: 6px; }
   .greeting { font-size: 25px; }
