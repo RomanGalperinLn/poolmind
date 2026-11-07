@@ -228,7 +228,20 @@ Every coordinator request needs `Authorization: Bearer <sha256("api:" + POOL_SEC
 1. **Problem (20 s).** "A capable model needs more memory than any one student laptop has, and our notes and exam prep shouldn't go to a cloud AI."
 2. **Offline proof (10 s).** Phone hotspot has no internet / Wi-Fi off: the badge reads "Offline · no internet".
 3. **Neither can alone (30 s).** Dashboard, "Does it fit?": Qwen3-30B is 18.6 GB; MacBook usable ~16 GB (default macOS GPU budget), Windows 16 GB. Neither bar reaches the line. The Windows bar shows what the worker reports: total RAM over the tunnel or a static `POOL_SERVERS` list, but the device's *free* memory when found over Hyperswarm (free RAM on CPU, VRAM on CUDA), which can be well under 16 GB. Check what it shows before presenting.
-4. **The pool (60 s).** Ask the hard question: <!-- TODO: demo question — insert the tested question here (Quick gets it wrong, Deep gets it right). --> Press **Quick** first: the 1B answers fast and gets it wrong. Press **Deep**: the button names "Pool · MacBook + Windows · Qwen3 30B", the answer streams and is right. Point at the layer map (MacBook 0–32, Windows 33–47 + out, read from the engine log) and the real tok/s and first-token time.
+4. **The pool (60 s).** Ask the hard question (paste it exactly):
+
+   ```text
+   What does this Python code print?
+
+   x = [1, 2, 3]
+   y = x
+   y.append(4)
+   x = x + [5]
+   print(len(x), len(y))
+   ```
+
+   The answer is `5 4`: `y` is the same list as `x`, so it gets the 4; `x + [5]` builds a new list. In testing (Qwen3 8B pool), Quick was wrong 8/8 times (it said "3 3", "3 and 4", "both 5"…) and Deep right 8/8, in about 9 s. Backup: *"If 5 machines take 5 minutes to make 5 widgets, how many minutes would it take 100 machines to make 100 widgets?"* (answer 5; Quick 0/8, Deep 8/8). **Re-run both 3× on the real 30B pool before the pitch.**
+   Press **Quick** first: the 1B answers fast and gets it wrong. Press **Deep**: the button names "Pool · MacBook + Windows · Qwen3 30B", the answer streams and is right. Point at the layer map (MacBook 0–32, Windows 33–47 + out, read from the engine log) and the real tok/s and first-token time.
 5. **Resilience (30 s).** Ctrl+C the Windows worker. Within seconds the Windows card says Offline. Ask Deep again: it's answered locally with "Pool unavailable — answered locally". Restart the worker: the coordinator reloads and Deep comes back without restarting the app. <!-- TODO: confirm — time the 30B reload on the real laptops (the Mac re-sends ~6 GB of weights to Windows). If it's more than ~20 s, end this segment at the fallback and don't wait for the reload on stage. -->
 6. **Close (20 s).** "QVAC puts AI on your laptop. PoolMind lets a few laptops run a model none of them could run alone, with no cloud and no server, and each one still works on its own."
 
