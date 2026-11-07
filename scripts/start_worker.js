@@ -51,11 +51,18 @@ if (!host) {
 
 console.log(`  device ${device}${detected ? ` — ${detected.reason}` : ' (set by --device / WORKER_DEVICE)'}`)
 
+// Keep the weights the pool host sends in a local cache, so only the first load pays the network
+// transfer and every reload after it (restart, re-split, resilience demo) is nearly instant.
+// Opt-in with --cache (not yet tested end to end; any client that can connect can write to the cache).
+const cache = args.includes('--cache') || process.env.WORKER_CACHE === '1'
+if (cache) console.log('  weight cache on: reloads after the first should skip the network transfer')
+
 const startServer = () =>
   startRpcServer({
     host,
     port,
     device,
+    cache,
     // The pool needs LAN access; only run this on the team's own hotspot.
     ...(loopback ? {} : { allowNonLoopbackHost: true }),
     ...(announce ? { discoveryTopic: config.topic } : {})

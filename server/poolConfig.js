@@ -20,7 +20,8 @@ export function loadPoolConfig() {
     hostDevice: process.env.POOL_HOST_DEVICE ?? config.hostDevice ?? defaultHostDevice(),
     minWorkers: Number(process.env.POOL_MIN_WORKERS ?? config.minWorkers ?? 2),
     discoveryTimeoutMs: Number(config.discoveryTimeoutMs ?? 5000),
-    split: config.split ?? 'equal',
+    // POOL_SPLIT=auto or e.g. POOL_SPLIT=6,1 (weights in device order: host first, then workers by address).
+    split: process.env.POOL_SPLIT ? (process.env.POOL_SPLIT === 'auto' ? 'auto' : process.env.POOL_SPLIT.split(',').map(Number)) : (config.split ?? 'equal'),
     workerNames: config.workerNames ?? {},
     servers: (process.env.POOL_SERVERS ? process.env.POOL_SERVERS.split(',') : (config.servers ?? [])).map((u) => u.trim()).filter(Boolean),
     ctxSize: Number(config.ctxSize ?? 4096),
