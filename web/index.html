@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PoolMind</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23256f5c'/><circle cx='11' cy='16' r='4' fill='white'/><circle cx='21' cy='11' r='3' fill='white'/><circle cx='21' cy='21' r='3' fill='white'/></svg>">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <h1>PoolMind</h1>
+      <p>Lecture captions and answers that never leave your devices</p>
+    </div>
+    <div class="badges">
+      <span id="netBadge" class="badge" title="Checked every 10 s with a TCP connect; no data is sent">Checking network…</span>
+      <span class="badge ok" title="Every model runs on this laptop or a classmate's laptop">No cloud AI</span>
+    </div>
+  </header>
+
+  <main class="grid">
+    <section class="card lecture" aria-labelledby="lectureTitle">
+      <div class="card-head">
+        <h2 id="lectureTitle">Lecture</h2>
+        <label class="lang">Translate to
+          <select id="langSelect"><option value="off">Off</option></select>
+        </label>
+      </div>
+
+      <div class="record-row">
+        <button id="recordBtn" class="record" type="button" disabled>
+          <span class="dot" aria-hidden="true"></span><span id="recordLabel">Loading models…</span>
+        </button>
+        <div class="meter" aria-hidden="true"><div id="meterFill"></div></div>
+        <span id="sttInfo" class="muted small"></span>
+      </div>
+
+      <div class="captions-head muted small">
+        <span>English</span><span id="transHead">Translation</span>
+      </div>
+      <ol id="captions" class="captions" aria-live="polite">
+        <li class="empty">Press <b>Record</b> and speak, or add notes below. Captions appear here.</li>
+      </ol>
+
+      <details class="more">
+        <summary>Add notes or an audio file instead</summary>
+        <textarea id="notesInput" rows="3" placeholder="Paste lecture notes or slides text…"></textarea>
+        <div class="row">
+          <button id="notesBtn" type="button" class="secondary">Add notes</button>
+          <label class="secondary file">Transcribe audio file<input id="fileInput" type="file" accept="audio/*" hidden></label>
+          <button id="clearBtn" type="button" class="ghost">Clear transcript</button>
+        </div>
+      </details>
+    </section>
+
+    <section class="card ask" aria-labelledby="askTitle">
+      <h2 id="askTitle">Ask about the lecture</h2>
+      <form id="askForm">
+        <textarea id="question" rows="2" placeholder="e.g. Why is the gradient with respect to the logits p − y?" required></textarea>
+        <div class="ask-buttons">
+          <button type="submit" data-mode="quick" class="quick">
+            <strong>Quick</strong><span id="quickSub">This laptop</span>
+          </button>
+          <button type="submit" data-mode="deep" class="deep">
+            <strong>Deep</strong><span id="deepSub">Pool</span>
+          </button>
+        </div>
+      </form>
+      <ol id="answers" class="answers"></ol>
+    </section>
+
+    <section class="card pool" aria-labelledby="poolTitle">
+      <div class="card-head">
+        <h2 id="poolTitle">The pool</h2>
+        <span id="poolState" class="pill">…</span>
+      </div>
+      <p id="poolMessage" class="muted small"></p>
+      <div id="poolMembers" class="members"></div>
+      <div id="poolFit" class="fit"></div>
+    </section>
+  </main>
+
+  <footer class="muted small">
+    Speech-to-text, translation, embeddings and the local model run on this laptop with QVAC.
+    Deep answers run on a model split layer by layer across the pool laptops.
+  </footer>
+  <script src="app.js" type="module"></script>
+</body>
+</html>

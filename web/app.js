@@ -1,0 +1,471 @@
+// PoolMind UI: microphone capture → captions, Quick/Deep questions, live pool status.
+const $ = (sel) => document.querySelector(sel)
+const els = {
+  netBadge: $('#netBadge'),
+  recordBtn: $('#recordBtn'),
+  recordLabel: $('#recordLabel'),
+  meterFill: $('#meterFill'),
+  sttInfo: $('#sttInfo'),
+  captions: $('#captions'),
+  captionsHead: $('.captions-head'),
+  transHead: $('#transHead'),
+  langSelect: $('#langSelect'),
+  notesInput: $('#notesInput'),
+  notesBtn: $('#notesBtn'),
+  fileInput: $('#fileInput'),
+  clearBtn: $('#clearBtn'),
+  askForm: $('#askForm'),
+  question: $('#question'),
+  answers: $('#answers'),
+  quickSub: $('#quickSub'),
+  deepSub: $('#deepSub'),
+  deepBtn: $('button.deep'),
+  poolState: $('#poolState'),
+  poolMessage: $('#poolMessage'),
+  poolMembers: $('#poolMembers'),
+  poolFit: $('#poolFit')
+}
+
+const SAMPLE_RATE = 16000
+let status = null
+let languagesFilled = false
+
+// ---------- helpers ----------
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
+}
+/** Minimal, safe formatting for model output: **bold**, `code` and $math$ as code. */
+function formatAnswer(text) {
+  return escapeHtml(text)
+    .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
+    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+    .replace(/\$\$?([^$\n]+?)\$\$?/g, '<code>$1</code>')
+}
+function el(tag, className, html) {
+  const node = document.createElement(tag)
+  if (className) node.className = className
+  if (html !== undefined) node.innerHTML = html
+  return node
+}
+
+// ---------- live events ----------
+function connectEvents() {
+  const source = new EventSource('/api/events')
+  source.onmessage = (msg) => {
+    const event = JSON.parse(msg.data)
+    if (event.type === 'status') renderStatus(event)
+    else if (event.type === 'caption') addCaption(event.segment, event.ms, event.audioSeconds)
+    else if (event.type === 'translation') setCaptionTranslation(event)
+    else if (event.type === 'cleared') resetCaptions()
+  }
+}
+
+// ---------- status ----------
+function renderStatus(s) {
+  status = s
+  // Network badge
+  if (s.internet === false) {
+    els.netBadge.textContent = 'Offline · no internet'
+    els.netBadge.className = 'badge offline'
+  } else if (s.internet === true) {
+    els.netBadge.textContent = 'Internet on · not used for AI'
+    els.netBadge.className = 'badge'
+  }
+  // Recording availability
+  if (!recorder.active) {
+    const sttReady = s.local.stt === 'ready'
+    els.recordBtn.disabled = !sttReady
+    els.recordLabel.textContent = sttReady ? 'Record' : s.local.stt === 'error' ? 'Speech model failed' : 'Loading models…'
+  }
+  els.quickSub.textContent = s.local.llm === 'ready' ? `This laptop · ${s.local.models.llm}` : 'Loading local model…'
+  // Languages
+  if (!languagesFilled) {
+    for (const [code, label] of Object.entries(s.languages)) els.langSelect.append(new Option(label, code))
+    els.langSelect.value = s.translation.lang
+    languagesFilled = true
+    applyTranslationLayout()
+  }
+  const t = s.translation
+  const langName = s.languages[t.lang] || ''
+  els.transHead.textContent = t.state === 'loading' ? `${langName} (loading model…)` : t.state === 'error' ? `${langName} (unavailable)` : langName
+  renderPool(s.pool)
+}
+
+function renderPool(pool) {
+  const host = pool.host
+  const ready = pool.ready
+  const stateName = !pool.reachable ? 'unreachable' : host?.state ?? 'unknown'
+  els.poolState.textContent = { ready: 'Ready', loading: 'Loading', discovering: 'Finding laptops', starting: 'Starting', down: 'Down', unreachable: 'Unreachable' }[stateName] ?? stateName
+  els.poolState.className = `pill ${stateName}`
+  els.poolMessage.textContent = ready
+    ? `${host.message}${host.lastTokensPerSecond ? ` · last answer ${host.lastTokensPerSecond} tok/s` : ''}`
+    : pool.error || host?.message || ''
+
+  // Deep button tells you where the answer will come from before you press it.
+  if (ready) {
+    els.deepSub.textContent = `Pool · ${host.members.length} laptops · ${host.model.label}`
+    els.deepBtn.classList.remove('down')
+  } else {
+    els.deepSub.textContent = 'Pool unavailable → answers on this laptop'
+    els.deepBtn.classList.add('down')
+  }
+
+  els.poolMembers.replaceChildren()
+  const members = host?.members ?? []
+  if (!members.length) {
+    els.poolMembers.append(el('p', 'muted small', pool.reachable ? 'Waiting for laptops to join…' : `No pool host at ${escapeHtml(pool.url)}. Start one with <code>npm run pool</code>.`))
+  }
+  const slots = host ? host.model.nLayers + 1 : 1
+  for (const m of members) {
+    const online = pool.reachable && m.online
+    const card = el('div', `member${online ? '' : ' offline'}`)
+    card.append(el('div', 'name', `<span class="status-dot"></span>${escapeHtml(m.name)}`))
+    const mem = m.freeMemoryGB != null ? `${m.freeMemoryGB} / ${m.totalMemoryGB} GB GPU free` : m.totalMemoryGB ? `${m.totalMemoryGB} GB RAM` : ''
+    card.append(el('div', 'sub', `${m.role === 'host' ? 'Pool host' : 'Worker'} · ${escapeHtml(m.device)}${mem ? ` · ${mem}` : ''}${online ? '' : ' · <b>offline</b>'}`))
+    if (m.first != null || m.output) {
+      const count = (m.first != null ? m.last - m.first + 1 : 0) + (m.output ? 1 : 0)
+      const start = m.first ?? host.model.nLayers
+      const bar = el('div', 'layerbar')
+      const slice = el('div', 'slice')
+      slice.style.left = `${(start / slots) * 100}%`
+      slice.style.width = `${(count / slots) * 100}%`
+      bar.append(slice)
+      bar.title = `Holds ${count} of ${slots} layers`
+      card.append(bar)
+      const range = m.first != null ? `Layers ${m.first}–${m.last}` : ''
+      card.append(el('div', 'layers', `${range}${m.output ? `${range ? ' + ' : ''}output` : ''} <span class="muted">of ${host.model.nLayers}</span>`))
+    } else {
+      card.append(el('div', 'sub', 'No layers assigned yet'))
+    }
+    els.poolMembers.append(card)
+  }
+  renderFit(host, members)
+}
+
+function renderFit(host, members) {
+  if (!host?.model || !members.some((m) => m.weight)) {
+    els.poolFit.replaceChildren()
+    return
+  }
+  const size = host.model.sizeGB
+  const total = members.reduce((n, m) => n + (m.weight || 0), 0)
+  const share = (size * (members[0].weight || 1)) / total
+  const laptop = status?.machine?.ramGB
+  const scale = Math.max(size, laptop || 0, 8)
+  const row = (label, value, cls) =>
+    `<span>${label}</span><div class="bar"><div class="${cls}" style="width:${(value / scale) * 100}%"></div></div><span class="num">${value.toFixed(1)} GB</span>`
+  els.poolFit.innerHTML = `
+    <div><b>${escapeHtml(host.model.label)}</b> weights are <b>${size} GB</b>. Split ${members.length} ways, each laptop holds about <b>${share.toFixed(1)} GB</b> (plus its share of the context cache).</div>
+    <div class="bars">
+      ${row('Whole model', size, 'model')}
+      ${row('Per laptop in pool', share, 'share')}
+      ${laptop ? row('This laptop’s RAM', laptop, 'model" style="opacity:.35;width:' + (laptop / scale) * 100 + '%') : ''}
+    </div>`
+}
+
+// ---------- captions ----------
+const captionNodes = new Map()
+function resetCaptions() {
+  captionNodes.clear()
+  els.captions.replaceChildren(el('li', 'empty', 'Press <b>Record</b> and speak, or add notes below. Captions appear here.'))
+}
+function addCaption(segment, ms, audioSeconds) {
+  els.captions.querySelector('.empty')?.remove()
+  const li = el('li')
+  li.dataset.id = segment.id
+  li.append(el('div', 'en', `<span class="id">#${segment.id}</span>${escapeHtml(segment.text)}`))
+  const tr = el('div', `tr${segment.translation ? '' : ' pending'}`, segment.translation ? escapeHtml(segment.translation) : els.langSelect.value === 'off' ? '' : 'translating…')
+  li.append(tr)
+  els.captions.append(li)
+  captionNodes.set(segment.id, tr)
+  els.captions.scrollTop = els.captions.scrollHeight
+  if (ms != null && audioSeconds) els.sttInfo.textContent = `Last caption: ${audioSeconds.toFixed(1)} s of audio in ${ms} ms`
+}
+function setCaptionTranslation({ id, text, error }) {
+  const node = captionNodes.get(id)
+  if (!node) return
+  node.classList.remove('pending')
+  node.textContent = error ? `(translation failed: ${error})` : text
+}
+function applyTranslationLayout() {
+  const off = els.langSelect.value === 'off'
+  els.captions.classList.toggle('no-trans', off)
+  els.captionsHead.classList.toggle('no-trans', off)
+}
+els.langSelect.addEventListener('change', async () => {
+  applyTranslationLayout()
+  await fetch('/api/lang', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lang: els.langSelect.value }) })
+})
+
+async function loadTranscript() {
+  const { segments } = await (await fetch('/api/transcript')).json()
+  for (const s of segments) addCaption(s)
+}
+
+// ---------- audio upload (sequential, keeps caption order) ----------
+let sendQueue = Promise.resolve()
+function sendPcm(samples) {
+  sendQueue = sendQueue.then(async () => {
+    try {
+      const res = await fetch('/api/audio', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: samples.buffer })
+      if (!res.ok) els.sttInfo.textContent = `Transcription error: ${(await res.json()).error}`
+    } catch (error) {
+      els.sttInfo.textContent = `Transcription error: ${error.message}`
+    }
+  })
+  return sendQueue
+}
+
+function resample(input, fromRate) {
+  if (fromRate === SAMPLE_RATE) return input
+  const ratio = fromRate / SAMPLE_RATE
+  const out = new Float32Array(Math.floor(input.length / ratio))
+  for (let i = 0; i < out.length; i++) {
+    const x = i * ratio
+    const i0 = Math.floor(x)
+    const i1 = Math.min(i0 + 1, input.length - 1)
+    out[i] = input[i0] + (input[i1] - input[i0]) * (x - i0)
+  }
+  return out
+}
+
+// ---------- energy-based segmenter ----------
+// Chunks end at a pause (so words are not cut in half) or after 10 s of continuous speech.
+const FRAME = 1600 // 100 ms at 16 kHz
+
+function createSegmenter(onChunk, onLevel = () => {}) {
+  let chunk = []
+  let chunkSamples = 0
+  let speech = false
+  let silentFrames = 0
+  let noise = 0.005
+
+  function flush() {
+    if (speech && chunkSamples > SAMPLE_RATE * 0.5) {
+      const out = new Float32Array(chunkSamples)
+      let o = 0
+      for (const f of chunk) {
+        out.set(f, o)
+        o += f.length
+      }
+      onChunk(out)
+    }
+    chunk = []
+    chunkSamples = 0
+    speech = false
+    silentFrames = 0
+  }
+
+  function push(frame) {
+    let sum = 0
+    for (const v of frame) sum += v * v
+    const rms = Math.sqrt(sum / frame.length)
+    onLevel(rms)
+    const isSpeech = rms > Math.max(0.012, noise * 2.5)
+    if (!isSpeech) noise = noise * 0.95 + rms * 0.05
+    chunk.push(frame)
+    chunkSamples += frame.length
+    if (isSpeech) {
+      speech = true
+      silentFrames = 0
+    } else {
+      silentFrames++
+    }
+    if (!speech) {
+      // Keep only a short pre-roll while nobody is talking.
+      while (chunk.length > 3) chunkSamples -= chunk.shift().length
+      return
+    }
+    const seconds = chunkSamples / SAMPLE_RATE
+    if ((silentFrames >= 6 && seconds >= 1.2) || seconds >= 10) flush()
+  }
+
+  return { push, flush }
+}
+
+// ---------- microphone ----------
+const recorder = { active: false, ctx: null, stream: null, node: null, pending: new Float32Array(0), segmenter: null }
+
+const WORKLET = `
+class Tap extends AudioWorkletProcessor {
+  process(inputs) { const ch = inputs[0][0]; if (ch) this.port.postMessage(ch.slice(0)); return true }
+}
+registerProcessor('tap', Tap)`
+
+async function startRecording() {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } })
+  let ctx
+  try {
+    ctx = new AudioContext({ sampleRate: SAMPLE_RATE })
+  } catch {
+    ctx = new AudioContext()
+  }
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' })))
+  const source = ctx.createMediaStreamSource(stream)
+  const node = new AudioWorkletNode(ctx, 'tap')
+  node.port.onmessage = (e) => onAudio(resample(e.data, ctx.sampleRate))
+  source.connect(node)
+  // Browsers only pull audio through nodes that reach the destination; mute it so nothing plays.
+  const mute = ctx.createGain()
+  mute.gain.value = 0
+  node.connect(mute).connect(ctx.destination)
+  await ctx.resume()
+  const segmenter = createSegmenter(sendPcm, (rms) => (els.meterFill.style.width = `${Math.min(100, rms * 900)}%`))
+  Object.assign(recorder, { active: true, ctx, stream, node, pending: new Float32Array(0), segmenter })
+  els.recordBtn.classList.add('on')
+  els.recordLabel.textContent = 'Stop'
+}
+
+function stopRecording() {
+  recorder.segmenter?.flush()
+  recorder.node?.disconnect()
+  recorder.stream?.getTracks().forEach((t) => t.stop())
+  recorder.ctx?.close()
+  recorder.active = false
+  els.recordBtn.classList.remove('on')
+  els.recordLabel.textContent = 'Record'
+  els.meterFill.style.width = '0'
+}
+
+function onAudio(samples) {
+  const merged = new Float32Array(recorder.pending.length + samples.length)
+  merged.set(recorder.pending)
+  merged.set(samples, recorder.pending.length)
+  let offset = 0
+  for (; offset + FRAME <= merged.length; offset += FRAME) recorder.segmenter.push(merged.subarray(offset, offset + FRAME).slice())
+  recorder.pending = merged.slice(offset)
+}
+
+els.recordBtn.addEventListener('click', async () => {
+  if (recorder.active) return stopRecording()
+  try {
+    await startRecording()
+  } catch (error) {
+    els.sttInfo.textContent = `Microphone unavailable: ${error.message}`
+  }
+})
+
+// ---------- audio file → same pipeline ----------
+els.fileInput.addEventListener('change', async () => {
+  const file = els.fileInput.files[0]
+  if (!file) return
+  els.sttInfo.textContent = `Decoding ${file.name}…`
+  try {
+    const decoded = await new AudioContext().decodeAudioData(await file.arrayBuffer())
+    const offline = new OfflineAudioContext(1, Math.ceil(decoded.duration * SAMPLE_RATE), SAMPLE_RATE)
+    const src = offline.createBufferSource()
+    src.buffer = decoded
+    src.connect(offline.destination)
+    src.start()
+    const pcm = (await offline.startRendering()).getChannelData(0)
+    const chunks = []
+    const segmenter = createSegmenter((c) => chunks.push(c))
+    for (let o = 0; o + FRAME <= pcm.length; o += FRAME) segmenter.push(pcm.slice(o, o + FRAME))
+    segmenter.flush()
+    for (let i = 0; i < chunks.length; i++) {
+      els.sttInfo.textContent = `Transcribing ${file.name}: part ${i + 1} of ${chunks.length}…`
+      await sendPcm(chunks[i])
+    }
+    els.sttInfo.textContent = `Transcribed ${file.name} (${decoded.duration.toFixed(0)} s)`
+  } catch (error) {
+    els.sttInfo.textContent = `Could not read audio file: ${error.message}`
+  }
+  els.fileInput.value = ''
+})
+
+els.notesBtn.addEventListener('click', async () => {
+  const text = els.notesInput.value.trim()
+  if (!text) return
+  await fetch('/api/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) })
+  els.notesInput.value = ''
+})
+els.clearBtn.addEventListener('click', () => fetch('/api/transcript/clear', { method: 'POST' }))
+
+// ---------- questions ----------
+els.question.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault()
+    els.askForm.requestSubmit(els.askForm.querySelector('button.quick'))
+  }
+})
+
+els.askForm.addEventListener('submit', async (e) => {
+  e.preventDefault()
+  const mode = e.submitter?.dataset.mode || 'quick'
+  const question = els.question.value.trim()
+  if (!question) return
+  const buttons = els.askForm.querySelectorAll('button')
+  buttons.forEach((b) => (b.disabled = true))
+
+  const card = el('li', 'answer')
+  card.append(el('div', 'q', escapeHtml(question)))
+  const where = el('div', 'where', `<span class="chip ${mode === 'deep' ? 'pool' : 'local'}">${mode === 'deep' ? 'Deep' : 'Quick'}…</span>`)
+  const fallback = el('div', 'fallback')
+  fallback.hidden = true
+  const body = el('div', 'text streaming')
+  card.append(where, fallback, body)
+  els.answers.prepend(card)
+
+  let text = ''
+  let label = ''
+  let whereKind = 'local'
+  try {
+    const res = await fetch('/api/ask', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question, mode }) })
+    if (!res.ok || !res.body) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`)
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let i
+      while ((i = buffer.indexOf('\n\n')) !== -1) {
+        const raw = buffer.slice(0, i)
+        buffer = buffer.slice(i + 2)
+        if (!raw.startsWith('data: ')) continue
+        const ev = JSON.parse(raw.slice(6))
+        if (ev.type === 'meta') {
+          label = ev.label
+          whereKind = ev.where
+          where.innerHTML = `<span class="chip ${ev.where}">${escapeHtml(ev.label)}</span>`
+          if (ev.fallback) {
+            fallback.hidden = false
+            fallback.textContent = `Pool unavailable — answered locally (${ev.fallback})`
+          }
+        } else if (ev.type === 'context') {
+          highlightSegments(ev.used)
+        } else if (ev.type === 'token') {
+          text += ev.text
+          body.innerHTML = formatAnswer(text)
+        } else if (ev.type === 'reset') {
+          text = ''
+          body.innerHTML = ''
+        } else if (ev.type === 'done') {
+          const stats = [`${ev.tokensPerSecond.toFixed(1)} tok/s`]
+          if (ev.firstTokenMs != null) stats.push(`first token ${(ev.firstTokenMs / 1000).toFixed(1)} s`)
+          stats.push(`${(ev.ms / 1000).toFixed(1)} s total`)
+          where.innerHTML = `<span class="chip ${whereKind}">${escapeHtml(ev.label || label)}</span><span class="muted">${stats.join(' · ')}</span>`
+        } else if (ev.type === 'error') {
+          body.append(el('div', 'err', `Error: ${escapeHtml(ev.message)}`))
+        }
+      }
+    }
+  } catch (error) {
+    body.append(el('div', 'err', `Error: ${escapeHtml(error.message)}`))
+  } finally {
+    body.classList.remove('streaming')
+    buttons.forEach((b) => (b.disabled = false))
+  }
+})
+
+function highlightSegments(ids) {
+  for (const id of ids) {
+    const li = els.captions.querySelector(`li[data-id="${id}"]`)
+    if (!li) continue
+    li.classList.add('flash')
+    setTimeout(() => li.classList.remove('flash'), 2500)
+  }
+}
+
+loadTranscript().then(connectEvents)
