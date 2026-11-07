@@ -16,7 +16,7 @@ import { poolModel } from './models.js'
 const EXIT_RESTART = 75
 const STALL_MS = Number(process.env.POOL_STALL_MS || 30000)
 const FIRST_EVENT_MS = Number(process.env.POOL_FIRST_EVENT_MS || 90000)
-const LOAD_TIMEOUT_MS = Number(process.env.POOL_LOAD_TIMEOUT_MS || 10 * 60 * 1000)
+const LOAD_TIMEOUT_MS = Number(process.env.POOL_LOAD_TIMEOUT_MS || 60 * 60 * 1000) // weights to workers over Wi-Fi can take a while
 const MISSES_BEFORE_LOST = 3
 // While the model loads, gigabytes of weights saturate the Wi-Fi and the worker, so heartbeats are
 // slow. Only give up on a worker after ~2 minutes of silence then (a dead worker also fails the load).
