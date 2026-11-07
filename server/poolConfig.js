@@ -22,7 +22,7 @@ export function loadPoolConfig() {
     discoveryTimeoutMs: Number(config.discoveryTimeoutMs ?? 5000),
     split: config.split ?? 'equal',
     workerNames: config.workerNames ?? {},
-    servers: process.env.POOL_SERVERS ? process.env.POOL_SERVERS.split(',') : (config.servers ?? []),
+    servers: (process.env.POOL_SERVERS ? process.env.POOL_SERVERS.split(',') : (config.servers ?? [])).map((u) => u.trim()).filter(Boolean),
     ctxSize: Number(config.ctxSize ?? 4096),
     file
   }

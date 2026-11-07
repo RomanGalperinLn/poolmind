@@ -15,6 +15,7 @@ import { poolModel } from './models.js'
 
 const EXIT_RESTART = 75
 const STALL_MS = Number(process.env.POOL_STALL_MS || 30000)
+const FIRST_EVENT_MS = Number(process.env.POOL_FIRST_EVENT_MS || 90000)
 const LOAD_TIMEOUT_MS = Number(process.env.POOL_LOAD_TIMEOUT_MS || 10 * 60 * 1000)
 const MISSES_BEFORE_LOST = 3
 const MAX_PROMPT_CHARS = 24000
@@ -401,6 +402,7 @@ function applyLoadLog(perDevice, devices, engineNames) {
 
 function watchWorkers() {
   const misses = new Map()
+  const uptimes = new Map()
   let running = false
   setInterval(async () => {
     if (running) return // a slow tick (e.g. over the tunnel) must not overlap the next one
@@ -410,9 +412,13 @@ function watchWorkers() {
         status.members
           .filter((m) => m.role === 'worker')
           .map(async (member) => {
-            const ok = Boolean(await heartbeat(member.url))
-            misses.set(member.url, ok ? 0 : (misses.get(member.url) ?? 0) + 1)
-            member.online = misses.get(member.url) < MISSES_BEFORE_LOST
+            const info = await heartbeat(member.url)
+            misses.set(member.url, info ? 0 : (misses.get(member.url) ?? 0) + 1)
+            // A worker that restarted between two checks answers again, but our RPC connection to it
+            // is gone: its uptime going backwards counts as lost.
+            const restarted = info && uptimes.has(member.url) && Number(info.uptimeMs) < uptimes.get(member.url)
+            if (info) uptimes.set(member.url, Number(info.uptimeMs))
+            member.online = !restarted && misses.get(member.url) < MISSES_BEFORE_LOST
           })
       )
       const lost = status.members.filter((m) => !m.online)
@@ -420,6 +426,8 @@ function watchWorkers() {
         setState('down', `Lost ${lost.map((m) => m.name).join(', ')} — restarting the pool host`)
         setTimeout(() => restart(), 1500)
       }
+    } catch (error) {
+      console.warn('[pool] worker check failed:', error.message)
     } finally {
       running = false
     }
@@ -538,6 +546,9 @@ function watchForJoins(loadedWorkers) {
       // does (SIGKILL the QVAC child, exit 75).
       await new Promise((r) => setTimeout(r, 1500))
       restart()
+    } catch (error) {
+      // e.g. getRpcDeviceMap rejecting an odd inventory: skip this round rather than crash the host
+      console.warn('[pool] join check failed:', error.message)
     } finally {
       running = false
     }
@@ -590,17 +601,22 @@ function startHttp() {
         res.on('close', stopIfGone)
         // A worker that vanishes mid-answer can leave the RPC pipeline blocked rather than erroring.
         // If nothing arrives for STALL_MS, restart the host; the client app falls back to local.
-        let watchdog = setTimeout(stalled, STALL_MS)
-        for await (const event of run.events) {
+        // The first event waits for prompt prefill across the laptops, so it gets a longer window.
+        let watchdog = setTimeout(stalled, FIRST_EVENT_MS)
+        try {
+          for await (const event of run.events) {
+            clearTimeout(watchdog)
+            watchdog = setTimeout(stalled, STALL_MS)
+            if (event.type !== 'contentDelta' || aborted) continue
+            firstTokenMs ??= Date.now() - started
+            tokens++
+            if (stream) res.write(chunk({ content: event.text }))
+          }
+        } finally {
+          // Also on errors (e.g. context overflow), or the stall timer would restart a healthy pool.
           clearTimeout(watchdog)
-          watchdog = setTimeout(stalled, STALL_MS)
-          if (event.type !== 'contentDelta' || aborted) continue
-          firstTokenMs ??= Date.now() - started
-          tokens++
-          if (stream) res.write(chunk({ content: event.text }))
+          res.off('close', stopIfGone)
         }
-        clearTimeout(watchdog)
-        res.off('close', stopIfGone)
         if (aborted) return null
         const final = await run.final
         const seconds = (Date.now() - started) / 1000

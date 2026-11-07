@@ -11,11 +11,18 @@ const SYSTEM = {
 const MAX_TURNS = 6
 const MAX_TURN_CHARS = 4000
 
+// Both models run with a 4096-token context; keep history to ~2000 tokens (~3 chars per token)
+// so the prompt plus a full answer always fits.
+const MAX_HISTORY_CHARS = 6000
+
 function buildMessages(history, question, mode) {
   const turns = (Array.isArray(history) ? history : [])
     .filter((t) => t && (t.role === 'user' || t.role === 'assistant') && typeof t.content === 'string' && t.content.trim())
     .slice(-MAX_TURNS)
     .map((t) => ({ role: t.role, content: t.content.slice(0, MAX_TURN_CHARS) }))
+  // Drop the oldest turns until the rest fit the budget.
+  let total = turns.reduce((n, t) => n + t.content.length, 0)
+  while (turns.length && total > MAX_HISTORY_CHARS) total -= turns.shift().content.length
   return [{ role: 'system', content: SYSTEM[mode] }, ...turns, { role: 'user', content: question }]
 }
 
