@@ -11,79 +11,72 @@
   <header class="top">
     <div class="brand">
       <h1>PoolMind</h1>
-      <p>Lecture captions and answers that never leave your devices</p>
+      <p>One large model split layer by layer across these laptops: private, no cloud, no server.</p>
     </div>
     <div class="badges">
-      <span id="netBadge" class="badge" title="Checked every 10 s with a TCP connect; no data is sent">Checking network…</span>
-      <span class="badge ok" title="Every model runs on this laptop or a classmate's laptop">No cloud AI</span>
+      <span id="netBadge" class="badge">Checking network…</span>
+      <span class="badge ok" title="Every model runs on a laptop in this pool">No cloud AI</span>
     </div>
   </header>
 
   <main class="grid">
-    <section class="card lecture" aria-labelledby="lectureTitle">
-      <div class="card-head">
-        <h2 id="lectureTitle">Lecture</h2>
-        <label class="lang">Translate to
-          <select id="langSelect"><option value="off">Off</option></select>
-        </label>
-      </div>
-
-      <div class="record-row">
-        <button id="recordBtn" class="record" type="button" disabled>
-          <span class="dot" aria-hidden="true"></span><span id="recordLabel">Loading models…</span>
-        </button>
-        <div class="meter" aria-hidden="true"><div id="meterFill"></div></div>
-        <span id="sttInfo" class="muted small"></span>
-      </div>
-
-      <div class="captions-head muted small">
-        <span>English</span><span id="transHead">Translation</span>
-      </div>
-      <ol id="captions" class="captions" aria-live="polite">
-        <li class="empty">Press <b>Record</b> and speak, or add notes below. Captions appear here.</li>
+    <section class="card chat" aria-labelledby="chatTitle">
+      <h2 id="chatTitle" class="visually-hidden">Chat</h2>
+      <ol id="messages" class="messages" aria-live="polite">
+        <li class="intro">
+          <p><b>Quick</b> answers on this laptop with QVAC.</p>
+          <p><b>Deep</b> runs a larger model whose layers are spread across the pool, so it can be bigger than any one laptop's memory.</p>
+        </li>
       </ol>
-
-      <details class="more">
-        <summary>Add notes or an audio file instead</summary>
-        <textarea id="notesInput" rows="3" placeholder="Paste lecture notes or slides text…"></textarea>
-        <div class="row">
-          <button id="notesBtn" type="button" class="secondary">Add notes</button>
-          <label class="secondary file">Transcribe audio file<input id="fileInput" type="file" accept="audio/*" hidden></label>
-          <button id="clearBtn" type="button" class="ghost">Clear transcript</button>
-        </div>
-      </details>
-    </section>
-
-    <section class="card ask" aria-labelledby="askTitle">
-      <h2 id="askTitle">Ask about the lecture</h2>
-      <form id="askForm">
-        <textarea id="question" rows="2" placeholder="e.g. Why is the gradient with respect to the logits p − y?" required></textarea>
-        <div class="ask-buttons">
+      <form id="composer" class="composer">
+        <label for="question" class="visually-hidden">Message</label>
+        <textarea id="question" rows="2" placeholder="Ask anything…  (Enter sends Deep, Shift+Enter for a new line)"></textarea>
+        <div class="send-buttons">
           <button type="submit" data-mode="quick" class="quick">
-            <strong>Quick</strong><span id="quickSub">This laptop</span>
+            <strong>Quick</strong><span id="quickSub">This laptop · QVAC</span>
           </button>
           <button type="submit" data-mode="deep" class="deep">
             <strong>Deep</strong><span id="deepSub">Pool</span>
           </button>
         </div>
       </form>
-      <ol id="answers" class="answers"></ol>
     </section>
 
-    <section class="card pool" aria-labelledby="poolTitle">
-      <div class="card-head">
-        <h2 id="poolTitle">The pool</h2>
-        <span id="poolState" class="pill">…</span>
+    <section class="dash" aria-labelledby="poolTitle">
+      <div class="card">
+        <div class="card-head">
+          <h2 id="poolTitle">The pool</h2>
+          <span id="poolState" class="pill">…</span>
+        </div>
+        <p id="poolMessage" class="pool-message"></p>
+        <p id="poolTransport" class="muted small"></p>
       </div>
-      <p id="poolMessage" class="muted small"></p>
-      <div id="poolMembers" class="members"></div>
-      <div id="poolFit" class="fit"></div>
+
+      <div class="card">
+        <h2>Layer map</h2>
+        <p id="layerSummary" class="muted small"></p>
+        <div id="layerMap" class="layermap"></div>
+        <ul id="layerLegend" class="legend"></ul>
+        <p id="layerSource" class="muted small"></p>
+      </div>
+
+      <div id="members" class="members"></div>
+
+      <div class="card">
+        <h2>Does it fit?</h2>
+        <div id="fit" class="fit"></div>
+      </div>
+
+      <div class="card">
+        <h2>Last Deep answer</h2>
+        <div id="lastDeep" class="last-deep"></div>
+      </div>
     </section>
   </main>
 
   <footer class="muted small">
-    Speech-to-text, translation, embeddings and the local model run on this laptop with QVAC.
-    Deep answers run on a model split layer by layer across the pool laptops.
+    A capable model needs more memory than any one student laptop has. PoolMind splits it layer by layer across the pool
+    (Apple Metal, CUDA or CPU), so together they run a model none of them can run alone. QVAC runs on every laptop as the local fallback.
   </footer>
   <script src="app.js" type="module"></script>
 </body>

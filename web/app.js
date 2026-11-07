@@ -1,39 +1,35 @@
-// PoolMind UI: microphone capture → captions, Quick/Deep questions, live pool status.
+// PoolMind UI: chat (Quick on this laptop, Deep on the pooled model) + live pool dashboard.
 const $ = (sel) => document.querySelector(sel)
 const els = {
   netBadge: $('#netBadge'),
-  recordBtn: $('#recordBtn'),
-  recordLabel: $('#recordLabel'),
-  meterFill: $('#meterFill'),
-  sttInfo: $('#sttInfo'),
-  captions: $('#captions'),
-  captionsHead: $('.captions-head'),
-  transHead: $('#transHead'),
-  langSelect: $('#langSelect'),
-  notesInput: $('#notesInput'),
-  notesBtn: $('#notesBtn'),
-  fileInput: $('#fileInput'),
-  clearBtn: $('#clearBtn'),
-  askForm: $('#askForm'),
+  messages: $('#messages'),
+  composer: $('#composer'),
   question: $('#question'),
-  answers: $('#answers'),
   quickSub: $('#quickSub'),
   deepSub: $('#deepSub'),
   deepBtn: $('button.deep'),
+  dash: $('.dash'),
   poolState: $('#poolState'),
   poolMessage: $('#poolMessage'),
-  poolMembers: $('#poolMembers'),
-  poolFit: $('#poolFit')
+  poolTransport: $('#poolTransport'),
+  layerSummary: $('#layerSummary'),
+  layerMap: $('#layerMap'),
+  layerLegend: $('#layerLegend'),
+  layerSource: $('#layerSource'),
+  members: $('#members'),
+  fit: $('#fit'),
+  lastDeep: $('#lastDeep')
 }
 
-const SAMPLE_RATE = 16000
-const ASK_TIMEOUT_MS = 180_000
-let status = null
-let languagesFilled = false
+const CHAT_TIMEOUT_MS = 180_000
+const POOL_POLL_MS = 2_000
+const POOL_FETCH_TIMEOUT_MS = 5_000
+const HISTORY_TURNS = 6
+const MEMBER_COLOURS = 4 // .m0 … .m3 in style.css
 
 // ---------- helpers ----------
 function escapeHtml(s) {
-  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 }
 /** Minimal, safe formatting for model output: **bold**, `code` and $math$ as code. */
 function formatAnswer(text) {
@@ -42,10 +38,16 @@ function formatAnswer(text) {
     .replace(/`([^`\n]+)`/g, '<code>$1</code>')
     .replace(/\$\$?([^$\n]+?)\$\$?/g, '<code>$1</code>')
 }
-/** Pool JSON comes from other machines: force numbers before they reach innerHTML. */
-function num(value, digits) {
+/** A finite number or null — for anything from the API that feeds maths or styles. */
+function finite(value) {
+  if (value === null || value === undefined || value === '') return null
   const n = Number(value)
-  if (!Number.isFinite(n)) return '?'
+  return Number.isFinite(n) ? n : null
+}
+/** API values are forced to numbers before they reach innerHTML. */
+function num(value, digits) {
+  const n = finite(value)
+  if (n === null) return '?'
   return digits == null ? String(n) : n.toFixed(digits)
 }
 function el(tag, className, html) {
@@ -54,454 +56,350 @@ function el(tag, className, html) {
   if (html !== undefined) node.innerHTML = html
   return node
 }
+const pct = (part, whole) => `${Math.max(0, Math.min(100, (part / whole) * 100))}%`
 
-// ---------- live events ----------
-// Caption events that arrive while the transcript is being (re)loaded; replayed on top of it.
-let transcriptBuffer = null
+// ---------- pool dashboard ----------
+const STATE_LABELS = { ready: 'Ready', loading: 'Loading', discovering: 'Finding laptops', starting: 'Starting', down: 'Down', unreachable: 'Unreachable' }
+const BACKENDS = new Set(['Metal', 'CUDA', 'CPU'])
 
-function applyCaptionEvent(event) {
-  if (event.type === 'caption') addCaption(event.segment, event.ms, event.audioSeconds)
-  else if (event.type === 'translation') setCaptionTranslation(event)
-  else if (event.type === 'cleared') resetCaptions()
-}
+let lastPoolJson = ''
+let poolSeq = 0
 
-function connectEvents() {
-  const source = new EventSource('/api/events')
-  // Fires on the first connect and after every automatic reconnect: resync captions missed meanwhile.
-  source.onopen = () => loadTranscript()
-  source.onmessage = (msg) => {
-    const event = JSON.parse(msg.data)
-    if (event.type === 'status') return renderStatus(event)
-    transcriptBuffer?.push(event)
-    applyCaptionEvent(event)
+async function refreshPool() {
+  const seq = ++poolSeq
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), POOL_FETCH_TIMEOUT_MS)
+  try {
+    const res = await fetch('/api/pool', { cache: 'no-store', signal: controller.signal })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const text = await res.text()
+    if (seq !== poolSeq) return // a newer request already rendered
+    const pool = JSON.parse(text)
+    if (text === lastPoolJson) return
+    lastPoolJson = text
+    els.dash.classList.remove('stale')
+    renderPool(pool)
+  } catch (error) {
+    if (seq !== poolSeq) return
+    lastPoolJson = ''
+    renderAppUnreachable(error.name === 'AbortError' ? 'no reply' : error.message)
+  } finally {
+    clearTimeout(timer)
   }
 }
 
-// ---------- status ----------
-function renderStatus(s) {
-  status = s
-  // Network badge
-  if (s.internet === false) {
-    els.netBadge.textContent = 'Offline · no internet'
-    els.netBadge.className = 'badge offline'
-  } else if (s.internet === true) {
-    els.netBadge.textContent = 'Internet on · not used for AI'
-    els.netBadge.className = 'badge'
-  }
-  // Recording availability
-  if (!recorder.active) {
-    const sttReady = s.local.stt === 'ready'
-    els.recordBtn.disabled = !sttReady
-    els.recordLabel.textContent = sttReady ? 'Record' : s.local.stt === 'error' ? 'Speech model failed' : 'Loading models…'
-  }
-  els.quickSub.textContent = s.local.llm === 'ready' ? `This laptop · ${s.local.models.llm}` : 'Loading local model…'
-  // Languages
-  if (!languagesFilled) {
-    for (const [code, label] of Object.entries(s.languages)) els.langSelect.append(new Option(label, code))
-    els.langSelect.value = s.translation.lang
-    languagesFilled = true
-    applyTranslationLayout()
-  }
-  const t = s.translation
-  const langName = s.languages[t.lang] || ''
-  els.transHead.textContent = t.state === 'loading' ? `${langName} (loading model…)` : t.state === 'error' ? `${langName} (unavailable)` : langName
-  renderPool(s.pool)
+async function pollPool() {
+  await refreshPool()
+  setTimeout(pollPool, POOL_POLL_MS)
+}
+
+function renderAppUnreachable(reason) {
+  setPill('unreachable')
+  els.poolMessage.textContent = `Cannot reach the PoolMind app on this laptop (${reason}). Retrying every ${POOL_POLL_MS / 1000} s.`
+  els.poolTransport.textContent = ''
+  els.dash.classList.add('stale')
+  setDeepButton(null)
+}
+
+function setPill(state) {
+  const key = Object.hasOwn(STATE_LABELS, state) ? state : 'unknown'
+  els.poolState.textContent = STATE_LABELS[key] ?? String(state ?? 'Unknown')
+  els.poolState.className = `pill ${key}`
 }
 
 function renderPool(pool) {
-  const host = pool.host
-  const ready = pool.ready
-  const stateName = !pool.reachable ? 'unreachable' : host?.state ?? 'unknown'
-  els.poolState.textContent = { ready: 'Ready', loading: 'Loading', discovering: 'Finding laptops', starting: 'Starting', down: 'Down', unreachable: 'Unreachable' }[stateName] ?? stateName
-  els.poolState.className = `pill ${stateName}`
-  els.poolMessage.textContent = ready
-    ? `${host.message}${host.transport ? ` · ${host.transport}` : ''}${host.lastTokensPerSecond ? ` · last answer ${num(host.lastTokensPerSecond)} tok/s` : ''}`
-    : pool.error || host?.message || ''
+  renderNetwork(pool.internet)
+  const members = Array.isArray(pool.members) ? pool.members : []
+  const model = pool.model && typeof pool.model === 'object' ? pool.model : null
 
-  // Deep button tells you where the answer will come from before you press it.
+  setPill(pool.reachable === false ? 'unreachable' : pool.state)
+  els.poolMessage.innerHTML = `${escapeHtml(pool.message ?? '')}${pool.error && !pool.ready ? `<span class="err">${escapeHtml(pool.error)}</span>` : ''}`
+  els.poolTransport.textContent = pool.transport ? `Transport: ${pool.transport}` : ''
+
+  const local = pool.local ?? {}
+  els.quickSub.textContent = `This laptop · QVAC · ${local.ready ? String(local.model ?? '') : `${String(local.state ?? 'starting')}…`}`
+  setDeepButton(pool.ready ? { members, model } : null)
+
+  renderLayerMap(model, members, pool.layerSource)
+  renderMembers(model, members)
+  renderFit(model, members)
+  renderLastDeep(pool.lastDeep)
+}
+
+function renderNetwork(internet) {
+  if (internet === false) {
+    els.netBadge.textContent = 'Offline · no internet'
+    els.netBadge.className = 'badge offline'
+  } else if (internet === true) {
+    els.netBadge.textContent = 'Internet on · not used for AI'
+    els.netBadge.className = 'badge'
+  } else {
+    els.netBadge.textContent = 'Checking network…'
+    els.netBadge.className = 'badge'
+  }
+}
+
+/** The Deep button says where the answer will come from before you press it. */
+function setDeepButton(ready) {
   if (ready) {
-    els.deepSub.textContent = `Pool · ${host.members.length <= 3 ? host.members.map((x) => String(x.name)).join(' + ') : `${host.members.length} laptops`} · ${String(host.model.label)}`
+    const names = ready.members.map((m) => String(m.name)).join(' + ')
+    els.deepSub.textContent = `Pool · ${names}${ready.model ? ` · ${String(ready.model.label)}` : ''}`
     els.deepBtn.classList.remove('down')
   } else {
     els.deepSub.textContent = 'Pool unavailable → answers on this laptop'
     els.deepBtn.classList.add('down')
   }
-
-  els.poolMembers.replaceChildren()
-  const members = host?.members ?? []
-  if (!members.length) {
-    els.poolMembers.append(el('p', 'muted small', pool.reachable ? 'Waiting for laptops to join…' : `No pool host at ${escapeHtml(String(pool.url))}. Start one with <code>npm run pool</code>.`))
-  }
-  const nLayers = Number(host?.model?.nLayers) || 0
-  const slots = nLayers + 1
-  for (const m of members) {
-    const online = pool.reachable && m.online
-    const card = el('div', `member${online ? '' : ' offline'}`)
-    card.append(el('div', 'name', `<span class="status-dot"></span>${escapeHtml(String(m.name))}`))
-    const mem = m.usableGB != null ? `≈${num(m.usableGB)} GB usable` : m.freeMemoryGB != null ? `${num(m.freeMemoryGB)} / ${num(m.totalMemoryGB)} GB GPU free` : m.totalMemoryGB ? `${num(m.totalMemoryGB)} GB RAM` : ''
-    card.append(el('div', 'sub', `${m.role === 'host' ? 'Pool host' : 'Worker'} · ${escapeHtml(String(m.device ?? ''))}${mem ? ` · ${mem}` : ''}${online ? '' : ' · <b>offline</b>'}`))
-    if (m.first != null || m.output) {
-      const first = Number(m.first)
-      const last = Number(m.last)
-      const count = (m.first != null ? last - first + 1 : 0) + (m.output ? 1 : 0)
-      const start = m.first != null ? first : nLayers
-      const bar = el('div', 'layerbar')
-      const slice = el('div', 'slice')
-      slice.style.left = `${(start / slots) * 100}%`
-      slice.style.width = `${(count / slots) * 100}%`
-      bar.append(slice)
-      bar.title = `Holds ${count} of ${slots} layers`
-      card.append(bar)
-      const range = m.first != null ? `Layers ${num(first)}–${num(last)}` : ''
-      card.append(el('div', 'layers', `${range}${m.output ? `${range ? ' + ' : ''}output` : ''} <span class="muted">of ${num(nLayers)}</span>`))
-    } else {
-      card.append(el('div', 'sub', online ? 'No layers assigned yet' : 'Left the pool — its layers are not available'))
-    }
-    els.poolMembers.append(card)
-  }
-  renderFit(host, members)
 }
 
-function renderFit(host, members) {
-  const size = Number(host?.model?.sizeGB)
-  const total = members.reduce((n, m) => n + (Number(m.weight) || 0), 0)
-  if (!Number.isFinite(size) || !(total > 0)) {
-    els.poolFit.replaceChildren()
+/** Layer slots a member holds, as contiguous [start, end] runs (slot nLayers = output layer). */
+function memberRuns(m, nLayers) {
+  const runs = []
+  const first = finite(m.first)
+  const last = finite(m.last)
+  if (first !== null && last !== null && last >= first) runs.push([Math.max(0, first), Math.min(nLayers - 1, last)])
+  if (m.output) {
+    const prev = runs.at(-1)
+    if (prev && prev[1] === nLayers - 1) prev[1] = nLayers
+    else runs.push([nLayers, nLayers])
+  }
+  return runs
+}
+
+function rangeText(m) {
+  const first = finite(m.first)
+  const last = finite(m.last)
+  const layers = first === null || last === null ? '' : first === last ? `${first}` : `${first}–${last}`
+  if (!m.output) return layers || 'none'
+  return layers ? `${layers} + out` : 'out'
+}
+
+const colourClass = (i) => `m${i % MEMBER_COLOURS}`
+
+function renderLayerMap(model, members, layerSource) {
+  const nLayers = finite(model?.nLayers)
+  els.layerMap.replaceChildren()
+  els.layerLegend.replaceChildren()
+  if (!nLayers || nLayers < 1) {
+    els.layerSummary.textContent = 'No model loaded yet.'
+    els.layerSource.textContent = ''
     return
   }
-  // Usable memory per laptop: GPU budget where known (Metal / discovered device), else RAM.
-  const rows = members.map((m) => ({
-    name: String(m.name),
-    share: (size * (Number(m.weight) || 0)) / total,
-    usable: Number(m.usableGB) || Number(m.freeMemoryGB) || Number(m.totalMemoryGB) || 0,
-    note: String(m.usableNote || (m.freeMemoryGB != null ? 'GPU free' : 'RAM'))
-  }))
-  const largest = rows.reduce((best, r) => (r.usable > best.usable ? r : best), rows[0])
-  const scale = Math.max(size, ...rows.map((r) => r.usable), 1)
-  const bar = (fill, cls, back = 0) =>
-    `<div class="bar">${back ? `<div class="usable" style="width:${(back / scale) * 100}%"></div>` : ''}<div class="${cls}" style="width:${(fill / scale) * 100}%"></div></div>`
-  const verdict =
-    largest.usable && size > largest.usable
-      ? `Too big for any one laptop here (largest: ${escapeHtml(largest.name)}, ≈${largest.usable.toFixed(1)} GB usable) — it only runs pooled.`
-      : largest.usable
-        ? `${escapeHtml(largest.name)} could hold it alone (≈${largest.usable.toFixed(1)} GB usable); the pool shares the load.`
-        : ''
-  els.poolFit.innerHTML = `
-    <div><b>${escapeHtml(String(host.model.label))}</b>: <b>${num(size)} GB</b> of weights. ${verdict}</div>
+  const slots = nLayers + 1
+  els.layerSummary.textContent = `${String(model.label)}: ${nLayers} transformer layers + 1 output layer. Each laptop holds a contiguous slice.`
+
+  const bar = el('div', 'layerbar')
+  members.forEach((m, i) => {
+    for (const [start, end] of memberRuns(m, nLayers)) {
+      const label = `${String(m.name)} · ${rangeText(m)}`
+      const seg = el('div', `seg ${colourClass(i)}${m.online ? '' : ' offline'}`)
+      seg.style.left = pct(start, slots)
+      seg.style.width = pct(end - start + 1, slots)
+      seg.title = `${label}${m.online ? '' : ' (offline)'}`
+      seg.append(el('span', '', escapeHtml(label)))
+      bar.append(seg)
+    }
+  })
+  const axis = el('div', 'axis', `<span>layer 0</span><span>layer ${num(nLayers - 1)} · output</span>`)
+  els.layerMap.append(bar, axis)
+
+  members.forEach((m, i) => {
+    const li = el('li', m.online ? '' : 'offline')
+    li.innerHTML = `<span class="swatch ${colourClass(i)}${m.online ? '' : ' offline'}"></span><b>${escapeHtml(m.name)}</b> ${escapeHtml(rangeText(m))}${m.online ? '' : ' <span class="tag bad">offline</span>'}`
+    els.layerLegend.append(li)
+  })
+  els.layerSource.textContent = layerSource === 'log' ? "Layer ranges from the engine's load log." : 'Layer ranges from the configured split.'
+}
+
+function renderMembers(model, members) {
+  els.members.replaceChildren()
+  if (!members.length) {
+    els.members.append(el('div', 'card muted small', 'No laptops have joined the pool yet.'))
+    return
+  }
+  const nLayers = finite(model?.nLayers)
+  members.forEach((m, i) => {
+    const card = el('article', `card member ${colourClass(i)}${m.online ? '' : ' offline'}`)
+    const backend = BACKENDS.has(m.backend) ? m.backend : '?'
+    card.append(
+      el(
+        'div',
+        'member-head',
+        `<span class="status-dot" title="${m.online ? 'Online' : 'Offline'}"></span><h3>${escapeHtml(m.name)}</h3>` +
+          `<span class="tag">${m.role === 'host' ? 'Pool host' : 'Worker'}</span><span class="tag backend">${escapeHtml(backend)}</span>`
+      )
+    )
+    if (m.device) card.append(el('div', 'device muted small', escapeHtml(m.device)))
+    if (!m.online) card.append(el('div', 'offline-note', 'Offline: its layers are missing from the pool'))
+
+    const rows = []
+    const first = finite(m.first)
+    const last = finite(m.last)
+    const count = finite(m.layerCount)
+    const of = count !== null && nLayers ? ` · ${num(count)} of ${num(nLayers + 1)}` : ''
+    if (first !== null && last !== null) rows.push(['Layers', `${num(first)}–${num(last)}${m.output ? ' (+ output)' : ''}${of}`])
+    else if (m.output) rows.push(['Layers', `Output layer only${of}`])
+    else rows.push(['Layers', 'None assigned yet'])
+    const slice = finite(m.sliceGB)
+    if (slice !== null) rows.push(['Slice in memory', `${num(slice, 1)} GB <span class="muted">${m.sliceSource === 'log' ? '(measured)' : '(estimated from split)'}</span>`])
+    const usable = finite(m.usableGB)
+    rows.push(['Usable memory', usable !== null ? `${num(usable, 1)} GB${m.usableNote ? `<span class="note">${escapeHtml(m.usableNote)}</span>` : ''}` : '<span class="muted">not reported</span>'])
+    card.append(el('dl', 'facts', rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')))
+    els.members.append(card)
+  })
+}
+
+function renderFit(model, members) {
+  const size = finite(model?.sizeGB)
+  if (size === null || size <= 0) {
+    els.fit.innerHTML = '<p class="muted small">Model size not known yet.</p>'
+    return
+  }
+  const label = escapeHtml(model.label ?? 'the model')
+  const rows = members.map((m, i) => ({ name: String(m.name), usable: finite(m.usableGB), cls: colourClass(i), online: m.online }))
+  const known = rows.filter((r) => r.usable !== null && r.usable > 0)
+  let verdict = 'Usable memory has not been reported yet.'
+  if (known.length) {
+    const best = known.reduce((a, b) => (b.usable > a.usable ? b : a))
+    verdict =
+      size > best.usable
+        ? `No single laptop here can hold ${label} (${num(size, 1)} GB); the pool can.`
+        : `${escapeHtml(best.name)} could hold it alone; the pool shares the load.`
+  }
+  const scale = Math.max(size, ...known.map((r) => r.usable))
+  const marker = `<i class="marker" style="left:${pct(size, scale)}"></i>`
+  const bar = (value, cls, withMarker) =>
+    `<div class="bar">${value !== null ? `<div class="fill ${cls}" style="width:${pct(value, scale)}"></div>` : ''}${withMarker ? marker : ''}</div>`
+  els.fit.innerHTML = `
+    <p class="verdict">${verdict}</p>
     <div class="bars">
-      <span>Whole model</span>${bar(size, 'model')}<span class="num">${size.toFixed(1)} GB</span>
+      <span class="name">Whole model</span>${bar(size, 'model', false)}<span class="num">${num(size, 1)} GB</span>
       ${rows
         .map(
           (r) =>
-            `<span>${escapeHtml(r.name)}</span>${bar(r.share, 'share', r.usable)}<span class="num">${r.share.toFixed(1)} of ${r.usable ? `≈${r.usable.toFixed(1)}` : '?'} GB</span>`
+            `<span class="name">${escapeHtml(r.name)}</span>${bar(r.usable, r.cls, true)}<span class="num">${r.usable !== null ? `${num(r.usable, 1)} GB` : '?'}</span>`
         )
         .join('')}
     </div>
-    <div class="muted small">Green: the weights each laptop holds (plus its share of the context cache). Grey: its usable memory (${rows.map((r) => `${escapeHtml(r.name)}: ${escapeHtml(r.note)}`).join('; ')}).</div>`
+    <p class="muted small">Laptop bars show usable memory; the dashed line marks the whole model (${num(size, 1)} GB).</p>`
 }
 
-// ---------- captions ----------
-const captionNodes = new Map()
-function resetCaptions() {
-  captionNodes.clear()
-  els.captions.replaceChildren(el('li', 'empty', 'Press <b>Record</b> and speak, or add notes below. Captions appear here.'))
-}
-function addCaption(segment, ms, audioSeconds) {
-  if (captionNodes.has(segment.id)) return
-  els.captions.querySelector('.empty')?.remove()
-  const li = el('li')
-  li.dataset.id = segment.id
-  li.append(el('div', 'en', `<span class="id">#${num(segment.id)}</span>${escapeHtml(segment.text)}`))
-  const tr = el('div', `tr${segment.translation ? '' : ' pending'}`, segment.translation ? escapeHtml(segment.translation) : els.langSelect.value === 'off' ? '' : 'translating…')
-  li.append(tr)
-  els.captions.append(li)
-  captionNodes.set(segment.id, tr)
-  els.captions.scrollTop = els.captions.scrollHeight
-  if (ms != null && audioSeconds) els.sttInfo.textContent = `Last caption: ${audioSeconds.toFixed(1)} s of audio in ${ms} ms`
-}
-function setCaptionTranslation({ id, lang, text, error }) {
-  // A translation still in flight when the user switched language belongs to the old language.
-  if (lang && lang !== els.langSelect.value) return
-  const node = captionNodes.get(id)
-  if (!node) return
-  node.classList.remove('pending')
-  node.textContent = error ? `(translation failed: ${error})` : text
-}
-function applyTranslationLayout() {
-  const off = els.langSelect.value === 'off'
-  els.captions.classList.toggle('no-trans', off)
-  els.captionsHead.classList.toggle('no-trans', off)
-}
-els.langSelect.addEventListener('change', async () => {
-  applyTranslationLayout()
-  await fetch('/api/lang', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lang: els.langSelect.value }) })
-})
-
-async function loadTranscript() {
-  const buffered = []
-  transcriptBuffer = buffered
-  try {
-    const res = await fetch('/api/transcript')
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    const { segments } = await res.json()
-    resetCaptions()
-    for (const s of segments) addCaption(s)
-    // Live events that raced the fetch; addCaption skips ids the transcript already had.
-    for (const event of buffered) applyCaptionEvent(event)
-    if (els.sttInfo.textContent.startsWith('Could not load transcript')) els.sttInfo.textContent = ''
-  } catch (error) {
-    els.sttInfo.textContent = `Could not load transcript: ${error.message}`
-  } finally {
-    if (transcriptBuffer === buffered) transcriptBuffer = null
+function renderLastDeep(lastDeep) {
+  const tps = finite(lastDeep?.tokensPerSecond)
+  if (!lastDeep || tps === null) {
+    els.lastDeep.innerHTML = '<p class="muted">No Deep answer yet.</p>'
+    return
   }
+  const first = finite(lastDeep.firstTokenMs)
+  const at = finite(lastDeep.at)
+  els.lastDeep.innerHTML = `
+    <div class="stat"><b>${num(tps, 1)}</b><span>tokens / s</span></div>
+    ${first !== null ? `<div class="stat"><b>${num(first / 1000, 1)} s</b><span>to first token</span></div>` : ''}
+    ${at !== null ? `<div class="stat at"><b>${escapeHtml(new Date(at).toLocaleTimeString())}</b><span>answered at</span></div>` : ''}`
 }
 
-// ---------- audio upload (sequential, keeps caption order) ----------
-let sendQueue = Promise.resolve()
-function sendPcm(samples) {
-  sendQueue = sendQueue.then(async () => {
-    try {
-      const res = await fetch('/api/audio', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: samples.buffer })
-      if (!res.ok) els.sttInfo.textContent = `Transcription error: ${(await res.json()).error}`
-    } catch (error) {
-      els.sttInfo.textContent = `Transcription error: ${error.message}`
-    }
-  })
-  return sendQueue
+// ---------- chat ----------
+/** Completed {role, content} turns, oldest first; the last HISTORY_TURNS go with each request. */
+const history = []
+let busy = false
+
+function scrollToEnd(force) {
+  const box = els.messages
+  if (force || box.scrollHeight - box.scrollTop - box.clientHeight < 80) box.scrollTop = box.scrollHeight
 }
 
-function resample(input, fromRate) {
-  if (fromRate === SAMPLE_RATE) return input
-  const ratio = fromRate / SAMPLE_RATE
-  const out = new Float32Array(Math.floor(input.length / ratio))
-  for (let i = 0; i < out.length; i++) {
-    const x = i * ratio
-    const i0 = Math.floor(x)
-    const i1 = Math.min(i0 + 1, input.length - 1)
-    out[i] = input[i0] + (input[i1] - input[i0]) * (x - i0)
-  }
-  return out
-}
-
-// ---------- energy-based segmenter ----------
-// Chunks end at a pause (so words are not cut in half) or after 10 s of continuous speech.
-const FRAME = 1600 // 100 ms at 16 kHz
-
-function createSegmenter(onChunk, onLevel = () => {}) {
-  let chunk = []
-  let chunkSamples = 0
-  let speech = false
-  let silentFrames = 0
-  let noise = 0.005
-
-  function flush() {
-    if (speech && chunkSamples > SAMPLE_RATE * 0.5) {
-      const out = new Float32Array(chunkSamples)
-      let o = 0
-      for (const f of chunk) {
-        out.set(f, o)
-        o += f.length
-      }
-      onChunk(out)
-    }
-    chunk = []
-    chunkSamples = 0
-    speech = false
-    silentFrames = 0
-  }
-
-  function push(frame) {
-    let sum = 0
-    for (const v of frame) sum += v * v
-    const rms = Math.sqrt(sum / frame.length)
-    onLevel(rms)
-    const isSpeech = rms > Math.max(0.012, noise * 2.5)
-    if (!isSpeech) noise = noise * 0.95 + rms * 0.05
-    chunk.push(frame)
-    chunkSamples += frame.length
-    if (isSpeech) {
-      speech = true
-      silentFrames = 0
-    } else {
-      silentFrames++
-    }
-    if (!speech) {
-      // Keep only a short pre-roll while nobody is talking.
-      while (chunk.length > 3) chunkSamples -= chunk.shift().length
-      return
-    }
-    const seconds = chunkSamples / SAMPLE_RATE
-    if ((silentFrames >= 6 && seconds >= 1.2) || seconds >= 10) flush()
-  }
-
-  return { push, flush }
-}
-
-// ---------- microphone ----------
-const recorder = { active: false, ctx: null, stream: null, node: null, pending: new Float32Array(0), segmenter: null }
-
-const WORKLET = `
-class Tap extends AudioWorkletProcessor {
-  process(inputs) { const ch = inputs[0][0]; if (ch) this.port.postMessage(ch.slice(0)); return true }
-}
-registerProcessor('tap', Tap)`
-
-async function startRecording() {
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } })
-  let ctx = null
-  try {
-    let source
-    try {
-      ctx = new AudioContext({ sampleRate: SAMPLE_RATE })
-      source = ctx.createMediaStreamSource(stream)
-    } catch {
-      // Firefox refuses to connect a mic to a context whose rate differs from the device's;
-      // fall back to the default rate and let onAudio resample.
-      await ctx?.close().catch(() => {})
-      ctx = new AudioContext()
-      source = ctx.createMediaStreamSource(stream)
-    }
-    const workletUrl = URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' }))
-    try {
-      await ctx.audioWorklet.addModule(workletUrl)
-    } finally {
-      URL.revokeObjectURL(workletUrl)
-    }
-    const node = new AudioWorkletNode(ctx, 'tap')
-    const rate = ctx.sampleRate
-    node.port.onmessage = (e) => onAudio(resample(e.data, rate))
-    source.connect(node)
-    // Browsers only pull audio through nodes that reach the destination; mute it so nothing plays.
-    const mute = ctx.createGain()
-    mute.gain.value = 0
-    node.connect(mute).connect(ctx.destination)
-    await ctx.resume()
-    const segmenter = createSegmenter(sendPcm, (rms) => (els.meterFill.style.width = `${Math.min(100, rms * 900)}%`))
-    Object.assign(recorder, { active: true, ctx, stream, node, pending: new Float32Array(0), segmenter })
-  } catch (error) {
-    stream.getTracks().forEach((t) => t.stop())
-    await ctx?.close().catch(() => {})
-    throw error
-  }
-  els.recordBtn.classList.add('on')
-  els.recordLabel.textContent = 'Stop'
-}
-
-function stopRecording() {
-  recorder.segmenter?.flush()
-  recorder.node?.disconnect()
-  recorder.stream?.getTracks().forEach((t) => t.stop())
-  recorder.ctx?.close()
-  recorder.active = false
-  els.recordBtn.classList.remove('on')
-  els.recordLabel.textContent = 'Record'
-  els.meterFill.style.width = '0'
-}
-
-function onAudio(samples) {
-  const merged = new Float32Array(recorder.pending.length + samples.length)
-  merged.set(recorder.pending)
-  merged.set(samples, recorder.pending.length)
-  let offset = 0
-  for (; offset + FRAME <= merged.length; offset += FRAME) recorder.segmenter.push(merged.subarray(offset, offset + FRAME).slice())
-  recorder.pending = merged.slice(offset)
-}
-
-els.recordBtn.addEventListener('click', async () => {
-  if (recorder.active) return stopRecording()
-  try {
-    await startRecording()
-  } catch (error) {
-    els.sttInfo.textContent = `Microphone unavailable: ${error.message}`
-  }
-})
-
-// ---------- audio file → same pipeline ----------
-els.fileInput.addEventListener('change', async () => {
-  const file = els.fileInput.files[0]
-  if (!file) return
-  els.sttInfo.textContent = `Decoding ${file.name}…`
-  try {
-    const decodeCtx = new AudioContext()
-    let decoded
-    try {
-      decoded = await decodeCtx.decodeAudioData(await file.arrayBuffer())
-    } finally {
-      decodeCtx.close().catch(() => {})
-    }
-    const offline = new OfflineAudioContext(1, Math.ceil(decoded.duration * SAMPLE_RATE), SAMPLE_RATE)
-    const src = offline.createBufferSource()
-    src.buffer = decoded
-    src.connect(offline.destination)
-    src.start()
-    const pcm = (await offline.startRendering()).getChannelData(0)
-    const chunks = []
-    const segmenter = createSegmenter((c) => chunks.push(c))
-    for (let o = 0; o + FRAME <= pcm.length; o += FRAME) segmenter.push(pcm.slice(o, o + FRAME))
-    segmenter.flush()
-    for (let i = 0; i < chunks.length; i++) {
-      els.sttInfo.textContent = `Transcribing ${file.name}: part ${i + 1} of ${chunks.length}…`
-      await sendPcm(chunks[i])
-    }
-    els.sttInfo.textContent = `Transcribed ${file.name} (${decoded.duration.toFixed(0)} s)`
-  } catch (error) {
-    els.sttInfo.textContent = `Could not read audio file: ${error.message}`
-  }
-  els.fileInput.value = ''
-})
-
-els.notesBtn.addEventListener('click', async () => {
-  const text = els.notesInput.value.trim()
-  if (!text) return
-  await fetch('/api/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) })
-  els.notesInput.value = ''
-})
-els.clearBtn.addEventListener('click', () => fetch('/api/transcript/clear', { method: 'POST' }))
-
-// ---------- questions ----------
 els.question.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey) {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault()
-    els.askForm.requestSubmit(els.askForm.querySelector('button.quick'))
+    if (!busy) els.composer.requestSubmit(els.deepBtn)
   }
 })
 
-els.askForm.addEventListener('submit', async (e) => {
+els.composer.addEventListener('submit', (e) => {
   e.preventDefault()
-  const mode = e.submitter?.dataset.mode || 'quick'
+  const mode = e.submitter?.dataset.mode === 'quick' ? 'quick' : 'deep'
   const question = els.question.value.trim()
-  if (!question) return
-  const buttons = els.askForm.querySelectorAll('button')
-  buttons.forEach((b) => (b.disabled = true))
+  if (!question || busy) return
+  els.question.value = ''
+  ask(question, mode)
+})
 
-  const card = el('li', 'answer')
-  card.append(el('div', 'q', escapeHtml(question)))
-  const where = el('div', 'where', `<span class="chip ${mode === 'deep' ? 'pool' : 'local'}">${mode === 'deep' ? 'Deep' : 'Quick'}…</span>`)
+function createAnswerCard(question, mode) {
+  els.messages.querySelector('.intro')?.remove()
+  els.messages.append(el('li', 'msg user', `<div class="bubble">${escapeHtml(question)}</div>`))
+  const card = el('li', 'msg answer')
+  const head = el('div', 'answer-head')
+  const chip = el('span', `chip ${mode === 'deep' ? 'pool' : 'local'}`, mode === 'deep' ? 'Deep · connecting…' : 'Quick · connecting…')
+  head.append(chip)
   const fallback = el('div', 'fallback')
   fallback.hidden = true
   const body = el('div', 'text streaming')
-  card.append(where, fallback, body)
-  els.answers.prepend(card)
+  const stats = el('div', 'stats')
+  card.append(head, fallback, body, stats)
+  els.messages.append(card)
+  scrollToEnd(true)
+  return { chip, fallback, body, stats }
+}
+
+async function ask(question, mode) {
+  busy = true
+  const buttons = els.composer.querySelectorAll('button')
+  buttons.forEach((b) => (b.disabled = true))
+  const ui = createAnswerCard(question, mode)
+  const sentHistory = history.slice(-HISTORY_TURNS)
 
   let text = ''
-  let label = ''
-  let whereKind = mode === 'deep' ? 'pool' : 'local'
   let finished = false // saw `done` or `error`; otherwise the stream was cut short
-  const setChip = (note) =>
-    (where.innerHTML = `<span class="chip ${escapeHtml(String(whereKind))}">${escapeHtml(String(label || (mode === 'deep' ? 'Deep' : 'Quick')))}</span><span class="muted">${escapeHtml(note)}</span>`)
+  let succeeded = false
   const showError = (message) => {
-    body.append(el('div', 'err', `Error: ${escapeHtml(message)}`))
-    setChip('failed')
+    ui.body.after(el('div', 'err', `Error: ${escapeHtml(message)}`))
+    ui.chip.classList.add('failed')
   }
+  const handle = (ev) => {
+    if (ev.type === 'meta') {
+      ui.chip.className = `chip ${ev.where === 'pool' ? 'pool' : 'local'}`
+      ui.chip.textContent = String(ev.label ?? (ev.where === 'pool' ? 'Pool' : 'This laptop'))
+      ui.fallback.hidden = !ev.fallback
+      if (ev.fallback) ui.fallback.textContent = `Pool unavailable — answered locally (${String(ev.fallback)})`
+    } else if (ev.type === 'token') {
+      text += String(ev.text ?? '')
+      ui.body.innerHTML = formatAnswer(text)
+      scrollToEnd(false)
+    } else if (ev.type === 'reset') {
+      text = ''
+      ui.body.innerHTML = ''
+    } else if (ev.type === 'done') {
+      finished = true
+      succeeded = true
+      if (ev.label) ui.chip.textContent = String(ev.label)
+      // JSON turns NaN into null, so check every number the server sends.
+      const parts = []
+      const tps = finite(ev.tokensPerSecond)
+      const firstMs = finite(ev.firstTokenMs)
+      const ms = finite(ev.ms)
+      if (tps !== null) parts.push(`<b>${num(tps, 1)}</b> tok/s`)
+      if (firstMs !== null) parts.push(`first token <b>${num(firstMs / 1000, 1)} s</b>`)
+      if (ms !== null) parts.push(`total <b>${num(ms / 1000, 1)} s</b>`)
+      ui.stats.innerHTML = parts.join('<span class="sep">·</span>')
+    } else if (ev.type === 'error') {
+      finished = true
+      showError(String(ev.message ?? 'unknown error'))
+    }
+  }
+
   // Never leave the Quick/Deep buttons disabled if the server or pool hangs.
   const controller = new AbortController()
   let timedOut = false
   const timer = setTimeout(() => {
     timedOut = true
     controller.abort()
-  }, ASK_TIMEOUT_MS)
+  }, CHAT_TIMEOUT_MS)
   try {
-    const res = await fetch('/api/ask', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question, mode }), signal: controller.signal })
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question, mode, history: sentHistory }),
+      signal: controller.signal
+    })
     if (!res.ok || !res.body) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`)
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
@@ -509,62 +407,34 @@ els.askForm.addEventListener('submit', async (e) => {
     for (;;) {
       const { value, done } = await reader.read()
       if (done) break
-      buffer += decoder.decode(value, { stream: true })
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
       let i
       while ((i = buffer.indexOf('\n\n')) !== -1) {
         const raw = buffer.slice(0, i)
         buffer = buffer.slice(i + 2)
         if (!raw.startsWith('data: ')) continue
-        const ev = JSON.parse(raw.slice(6))
-        if (ev.type === 'meta') {
-          label = ev.label
-          whereKind = ev.where
-          setChip('')
-          if (ev.fallback) {
-            fallback.hidden = false
-            fallback.textContent = `Pool unavailable — answered locally (${ev.fallback})`
-          }
-        } else if (ev.type === 'context') {
-          highlightSegments(ev.used)
-        } else if (ev.type === 'token') {
-          text += ev.text
-          body.innerHTML = formatAnswer(text)
-        } else if (ev.type === 'reset') {
-          text = ''
-          body.innerHTML = ''
-        } else if (ev.type === 'done') {
-          finished = true
-          if (ev.label) label = ev.label
-          // JSON turns NaN into null, so check every number the server sends.
-          const stats = []
-          if (Number.isFinite(ev.tokensPerSecond)) stats.push(`${ev.tokensPerSecond.toFixed(1)} tok/s`)
-          if (Number.isFinite(ev.firstTokenMs)) stats.push(`first token ${(ev.firstTokenMs / 1000).toFixed(1)} s`)
-          if (Number.isFinite(ev.ms)) stats.push(`${(ev.ms / 1000).toFixed(1)} s total`)
-          setChip(stats.join(' · '))
-        } else if (ev.type === 'error') {
-          finished = true
-          showError(String(ev.message))
+        let ev
+        try {
+          ev = JSON.parse(raw.slice(6))
+        } catch {
+          continue // a malformed event must not kill the rest of the answer
         }
+        handle(ev)
       }
     }
     if (!finished) showError('Answer interrupted — the connection closed before the answer finished.')
   } catch (error) {
-    showError(timedOut ? `No answer after ${ASK_TIMEOUT_MS / 1000} s — gave up.` : error.message)
+    showError(timedOut ? `No answer after ${CHAT_TIMEOUT_MS / 1000} s — gave up.` : error.message)
   } finally {
     clearTimeout(timer)
-    body.classList.remove('streaming')
+    ui.body.classList.remove('streaming')
+    if (!text) ui.body.remove()
+    if (succeeded && text.trim()) history.push({ role: 'user', content: question }, { role: 'assistant', content: text })
+    busy = false
     buttons.forEach((b) => (b.disabled = false))
-  }
-})
-
-function highlightSegments(ids) {
-  for (const id of ids) {
-    const li = els.captions.querySelector(`li[data-id="${id}"]`)
-    if (!li) continue
-    li.classList.add('flash')
-    setTimeout(() => li.classList.remove('flash'), 2500)
+    scrollToEnd(false)
+    if (mode === 'deep') refreshPool() // pick up lastDeep without waiting for the next poll
   }
 }
 
-// The transcript is loaded from EventSource `open`, so a failed first fetch is retried on reconnect.
-connectEvents()
+pollPool()

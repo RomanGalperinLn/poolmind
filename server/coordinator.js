@@ -8,7 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import express from 'express'
-import { discoverRpcServers, getRpcDeviceMap, loadModel, completion, cancel, close } from '@qvac/sdk'
+import { discoverRpcServers, getRpcDeviceMap, loadModel, completion, cancel, close, subscribeServerLogs, VERBOSITY } from '@qvac/sdk'
 import { loadPoolConfig, apiToken, isPrivateIPv4, usingPlaceholderTopic } from './poolConfig.js'
 import { poolModel } from './models.js'
 
@@ -53,6 +53,9 @@ const status = {
   members: [],
   split: null,
   lastTokensPerSecond: null,
+  lastFirstTokenMs: null,
+  // 'log' once layer counts and slice memory have been read from the engine's load log.
+  layerSource: 'split',
   lastAnswerAt: null,
   answers: 0,
   readySince: null,
@@ -198,6 +201,7 @@ function describeMembers(workers, weights) {
       role: 'host',
       url: `localhost`,
       device: config.hostDevice,
+      backendDevice: config.hostDevice,
       totalMemoryGB: round(os.totalmem() / GB),
       freeMemoryGB: null,
       ...hostUsable(),
@@ -211,6 +215,7 @@ function describeMembers(workers, weights) {
       role: 'worker',
       url: device.url,
       device: device.alias,
+      backendDevice: info?.device ?? null, // the worker's own ggml device (MTL0 / CUDA0 / CPU), from its heartbeat
       // Discovery reports GPU memory per device; the static list only has the heartbeat's system RAM.
       totalMemoryGB: round((device.totalMemory || info?.totalMemory || 0) / GB),
       freeMemoryGB: device.freeMemory ? round(device.freeMemory / GB) : null,
@@ -223,7 +228,10 @@ function describeMembers(workers, weights) {
   })
   if (weights) {
     const ranges = layerRanges(model.nLayers, weights)
-    members.forEach((m, i) => Object.assign(m, ranges[i], { weight: weights[i] }))
+    const total = weights.reduce((a, b) => a + b, 0)
+    members.forEach((m, i) =>
+      Object.assign(m, ranges[i], { weight: weights[i], sliceGB: round((status.model.sizeGB * weights[i]) / total), sliceSource: 'split' })
+    )
   }
   return members
 }
@@ -240,6 +248,7 @@ async function loadPool(workers) {
     setState('down', `Model load took longer than ${LOAD_TIMEOUT_MS / 60000} min — restarting`)
     restart()
   }, LOAD_TIMEOUT_MS)
+  const buffers = captureLoadLog()
   modelId = await loadModel({
     modelSrc: model.src,
     // Needed when src is a URL or file path rather than a registry constant.
@@ -252,10 +261,13 @@ async function loadPool(workers) {
       'tensor-split': weights.join(','),
       gpu_layers: 999,
       ctx_size: config.ctxSize,
+      verbosity: VERBOSITY.INFO, // the per-device buffer lines that feed the layer map are INFO-level
       predict: 700 // cap answer length so one question cannot hold the shared pool for minutes
     }
   })
   clearTimeout(loadTimer)
+  await new Promise((r) => setTimeout(r, 500)) // let the last log lines arrive
+  applyLoadLog(buffers.stop(), devices)
   status.readySince = Date.now()
   try {
     saveKnownWorkers(status.members)
@@ -266,6 +278,72 @@ async function loadPool(workers) {
 }
 
 /** Heartbeat every worker; a worker is lost after MISSES_BEFORE_LOST misses in a row. Runs during loading too. */
+/**
+ * Collect the engine's per-device buffer lines during a load, e.g.
+ *   "MTL0_Mapped model buffer size = 599.18 MiB", "RPC0[10.0.0.5:50052] KV buffer size = 8.50 MiB",
+ *   "MTL0 compute buffer size = 116.05 MiB", "CPU_Mapped model buffer size = 205.49 MiB".
+ * @returns {{stop(): Map<string, {model: number, kv: number, compute: number}>}}
+ */
+function captureLoadLog() {
+  const perDevice = new Map()
+  const re = /\b([A-Za-z]+\d*)(?:_Mapped)?(?:\[[^\]]*\])?\s+(model|KV|compute|output) buffer size =\s+([\d.]+) MiB/
+  let unsubscribe = () => {}
+  try {
+    unsubscribe = subscribeServerLogs((log) => {
+      const m = re.exec(String(log.message))
+      if (!m) return
+      const entry = perDevice.get(m[1]) ?? { model: 0, kv: 0, compute: 0 }
+      const kind = m[2] === 'KV' ? 'kv' : m[2] === 'output' ? 'compute' : m[2]
+      entry[kind] += Number(m[3])
+      perDevice.set(m[1], entry)
+    })
+  } catch (error) {
+    console.warn('[pool] cannot read engine logs; layer map stays computed from the split:', error.message)
+  }
+  return {
+    stop() {
+      try {
+        unsubscribe?.()
+      } catch {}
+      return perDevice
+    }
+  }
+}
+
+/**
+ * Replace the split-based estimates with what the engine reported. The KV cache is allocated per
+ * layer, so each device's share of it gives its layer count; buffers give the memory its slice uses.
+ */
+function applyLoadLog(perDevice, devices) {
+  if (!perDevice.size) return
+  const MiB = 1024 * 1024
+  const deviceOf = (member) => (member.role === 'host' ? config.hostDevice : member.device)
+  for (const member of status.members) {
+    const entry = perDevice.get(deviceOf(member))
+    if (!entry) continue
+    // The host also holds the CPU-side buffers (token embeddings, output staging).
+    const cpu = member.role === 'host' ? perDevice.get('CPU') : null
+    const mib = entry.model + entry.kv + entry.compute + (cpu ? cpu.model + cpu.kv + cpu.compute : 0)
+    member.sliceGB = round((mib * MiB) / GB, 2)
+    member.sliceSource = 'log'
+  }
+  const kv = devices.map((d) => perDevice.get(d)?.kv ?? 0)
+  const kvTotal = kv.reduce((a, b) => a + b, 0)
+  if (kvTotal > 0 && kv.every((k) => k > 0)) {
+    const counts = kv.map((k) => Math.round((model.nLayers * k) / kvTotal))
+    if (counts.reduce((a, b) => a + b, 0) === model.nLayers) {
+      let next = 0
+      counts.forEach((count, i) => {
+        const member = status.members[i]
+        Object.assign(member, { first: next, last: next + count - 1, output: i === counts.length - 1 })
+        next += count
+      })
+      status.layerSource = 'log'
+      console.log(`[pool] layer map from engine log: ${status.members.map((m) => `${m.name} ${m.first}–${m.last}`).join(', ')}`)
+    }
+  }
+}
+
 function watchWorkers() {
   const misses = new Map()
   let running = false
@@ -382,6 +460,7 @@ function startHttp() {
       })
       if (!result) return // client disconnected; nothing to send
       status.lastTokensPerSecond = round(result.tokensPerSecond)
+      status.lastFirstTokenMs = result.firstTokenMs
       status.lastAnswerAt = Date.now()
       status.answers++
       const poolmind = { tokens_per_second: result.tokensPerSecond, first_token_ms: result.firstTokenMs, laptops: status.members.length, names: status.members.map((m) => m.name), model: model.label }

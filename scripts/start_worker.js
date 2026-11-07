@@ -1,14 +1,17 @@
 // Pool worker (laptops B, C): runs QVAC's in-process GGML RPC server on the LAN and
 // announces it on the pool's Hyperswarm topic so the pool host finds it by topic, not IP.
-//   node scripts/start_worker.js [--host 192.168.x.y] [--port 50052] [--name "Laptop B"] [--device MTL0|Vulkan0|CPU] [--verbose]
+//   node scripts/start_worker.js [--host 192.168.x.y] [--port 50052] [--name "Laptop B"] [--device MTL0|CUDA0|Vulkan0|CPU] [--verbose]
 // Heartbeat for the pool host is served on port + 1.
+// Default device: MTL0 on macOS, CUDA0 on Windows/Linux with a usable NVIDIA GPU, else CPU (server/devices.js).
 // Local single-machine test (nothing exposed, no announcement):
 //   node scripts/start_worker.js --host 127.0.0.1 --port 50052 --no-announce
 import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import { startRpcServer, stopRpcServer, close, heartbeat } from '@qvac/sdk'
 import { setGlobalConsoleOutput, setGlobalLogLevel } from '@qvac/sdk/logging'
 import { loadPoolConfig, lanAddress, usingPlaceholderTopic } from '../server/poolConfig.js'
+import { detectGpuDevice } from '../server/devices.js'
 
 const args = process.argv.slice(2)
 const arg = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined)
@@ -19,13 +22,15 @@ if (args.includes('--verbose')) {
   setGlobalConsoleOutput(true)
   setGlobalLogLevel('debug')
 }
-const host = arg('--host') || process.env.WORKER_HOST || lanAddress()
+const host = arg('--host') || process.env.WORKER_HOST || hotspotAddress()
 const port = Number(arg('--port') || process.env.WORKER_PORT || 50052)
 const name = arg('--name') || process.env.WORKER_NAME || os.hostname().replace(/\.local$/, '')
 const announce = !args.includes('--no-announce')
-// Expose only the GPU. Without this the server also offers its CPU "BLAS" device, and layers
+// Expose exactly one device. Without this the server also offers its CPU "BLAS" device, and layers
 // placed there abort the worker (BLAS cannot run ops such as RMS_NORM).
-const device = arg('--device') || process.env.WORKER_DEVICE || (process.platform === 'darwin' ? 'MTL0' : 'Vulkan0')
+const chosenDevice = arg('--device') || process.env.WORKER_DEVICE
+const detected = chosenDevice ? null : detectGpuDevice()
+let device = chosenDevice || detected.device
 const loopback = host === '127.0.0.1' || host === 'localhost'
 
 if (announce && usingPlaceholderTopic(config)) {
@@ -43,9 +48,10 @@ if (!host) {
   process.exit(1)
 }
 
-let server
-try {
-  server = await startRpcServer({
+console.log(`  device ${device}${detected ? ` — ${detected.reason}` : ' (set by --device / WORKER_DEVICE)'}`)
+
+const startServer = () =>
+  startRpcServer({
     host,
     port,
     device,
@@ -53,7 +59,19 @@ try {
     ...(loopback ? {} : { allowNonLoopbackHost: true }),
     ...(announce ? { discoveryTopic: config.topic } : {})
   })
-  console.log(`✓ PoolMind worker serving ${server.url}`)
+
+let server
+try {
+  try {
+    server = await startServer()
+  } catch (error) {
+    // An auto-picked CUDA0 can still be missing at runtime (driver / cuBLAS mismatch): fall back to CPU.
+    if (!detected || device === 'CPU' || !/device/i.test(`${error?.name} ${error?.code} ${error?.message}`)) throw error
+    console.error(`⚠ ${device} unavailable (${error.message}) — falling back to CPU`)
+    device = 'CPU'
+    server = await startServer()
+  }
+  console.log(`✓ PoolMind worker serving ${server.url} on ${device}`)
   if (announce) console.log(`  announced on topic "${config.topic}" — the pool host will find it automatically`)
   else console.log('  not announced — list it in POOL_SERVERS / config "servers" on the pool host')
   startHeartbeat()
@@ -75,7 +93,7 @@ function startHeartbeat() {
     .createServer((req, res) => {
       if (req.url !== '/health') return res.writeHead(404).end()
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ ok: true, name, rpcUrl: server.url, totalMemory: os.totalmem(), uptimeMs: Date.now() - startedAt }))
+      res.end(JSON.stringify({ ok: true, name, device, rpcUrl: server.url, totalMemory: os.totalmem(), uptimeMs: Date.now() - startedAt }))
     })
     .on('error', (error) => {
       console.error(`✖ Heartbeat port ${port + 1} unavailable (${error.code}). Pick another --port.`)
@@ -87,16 +105,48 @@ function startHeartbeat() {
 /**
  * If the QVAC worker process dies (e.g. a native abort while serving), the RPC server is gone but
  * this Node process would keep answering /health. Exit instead so the pool host sees us leave;
- * start_worker.sh restarts a clean worker.
+ * scripts/supervise.js (npm run worker) restarts a clean worker.
  */
 function watchQvacWorker() {
   setInterval(async () => {
     const ok = await Promise.race([heartbeat().then(() => true, () => false), new Promise((r) => setTimeout(() => r(false), 3000))])
-    if (!ok && !stopping) {
-      console.error('✖ QVAC RPC worker stopped responding — exiting so the pool host notices')
+    // After a crash the SDK quietly spawns a fresh QVAC process on the next call, which answers
+    // heartbeat() but has no RPC server. A refused connection on our RPC port reveals that.
+    // (A timeout is fine: the port serves one client at a time, so a busy server may not accept.)
+    const refused = ok && (await rpcPortRefused())
+    if ((!ok || refused) && !stopping) {
+      console.error(`✖ QVAC RPC ${refused ? 'server is gone' : 'worker stopped responding'} — exiting so the pool host notices`)
       process.exit(70)
     }
-  }, 2000).unref()
+  }, 5000).unref()
+}
+
+function rpcPortRefused() {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host, port })
+    const done = (refused) => {
+      socket.destroy()
+      resolve(refused)
+    }
+    socket.setTimeout(1500, () => done(false))
+    socket.once('connect', () => done(false))
+    socket.once('error', (error) => done(error.code === 'ECONNREFUSED'))
+  })
+}
+
+/**
+ * Private IPv4 of the real network adapter. Windows laptops often also have Hyper-V / WSL / VPN
+ * adapters with private addresses that the other laptops cannot reach, so skip those by name.
+ */
+function hotspotAddress() {
+  const virtual = /vEthernet|Hyper-V|WSL|VirtualBox|VMware|Loopback|Bluetooth|docker|vboxnet|vmnet|utun|tailscale|zerotier|wireguard/i
+  for (const [ifname, addrs] of Object.entries(os.networkInterfaces())) {
+    if (virtual.test(ifname)) continue
+    for (const a of addrs ?? []) {
+      if (a.family === 'IPv4' && !a.internal && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a.address)) return a.address
+    }
+  }
+  return lanAddress()
 }
 
 let stopping = false

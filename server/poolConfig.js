@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { defaultGpuDevice } from './devices.js'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -28,9 +29,9 @@ export function loadPoolConfig() {
 }
 
 function defaultHostDevice() {
-  // The pool host contributes its own GPU as the first slice. "none" = workers only.
-  if (process.platform === 'darwin') return 'MTL0'
-  return 'Vulkan0'
+  // The pool host contributes its own GPU as the first slice ("none" = workers only).
+  // MTL0 on a Mac, CUDA0 with NVIDIA + CUDA 13, else CPU — never Vulkan by default (see devices.js).
+  return defaultGpuDevice()
 }
 
 /** First private IPv4 address, used by workers to bind the RPC server to the hotspot LAN. */

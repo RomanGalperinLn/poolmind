@@ -1,16 +1,16 @@
 {
   "name": "poolmind",
   "version": "1.0.0",
-  "description": "Pool student laptops into one bigger on-device AI model with QVAC \u2014 no cloud, no server",
+  "description": "Pool student laptops into one bigger on-device AI model with QVAC — no cloud, no server",
   "main": "index.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "start": "node --env-file-if-exists=.env server/index.js",
-    "worker": "bash scripts/start_worker.sh",
-    "pool": "bash scripts/start_pool.sh",
+    "worker": "node scripts/supervise.js 70 scripts/start_worker.js",
+    "pool": "node scripts/supervise.js 75 server/coordinator.js",
     "setup": "node --env-file-if-exists=.env scripts/setup_models.js",
-    "smoke": "node scripts/smoke_local.js",
-    "tunnel": "bash scripts/tunnel.sh"
+    "smoke": "node --env-file-if-exists=.env scripts/smoke_local.js",
+    "tunnel": "node --env-file-if-exists=.env scripts/tunnel.js"
   },
   "keywords": [],
   "author": "",
