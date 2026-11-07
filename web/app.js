@@ -32,11 +32,28 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 }
 /** Minimal, safe formatting for model output: **bold**, `code` and $math$ as code. */
+/**
+ * Models often answer in LaTeX despite being asked not to. Turn the common commands into plain text
+ * (no maths library: the page must work offline) before formatting.
+ */
+function delatex(text) {
+  let t = text
+  for (let i = 0; i < 3; i++) t = t.replace(/\\[dt]?frac\{([^{}]*)\}\{([^{}]*)\}/g, '($1)/($2)') // nested fracs
+  t = t.replace(/\((\w+)\)\/\((\w+)\)/g, '$1/$2') // (3)/(5) → 3/5
+  t = t.replace(/\\(?:text|mathrm|mathbf|operatorname|boxed)\{([^{}]*)\}/g, '$1')
+  t = t.replace(/\\sqrt\{([^{}]*)\}/g, '√($1)')
+  const symbols = { times: '×', cdot: '·', div: '÷', le: '≤', leq: '≤', ge: '≥', geq: '≥', ne: '≠', neq: '≠', approx: '≈', pm: '±', infty: '∞', to: '→', rightarrow: '→', Rightarrow: '⇒', cap: '∩', cup: '∪', sum: 'Σ', prod: 'Π', alpha: 'α', beta: 'β', mu: 'μ', sigma: 'σ', lambda: 'λ', pi: 'π', theta: 'θ', ldots: '…', dots: '…' }
+  t = t.replace(/\\([A-Za-z]+)\b/g, (m, name) => symbols[name] ?? (/^(left|right|displaystyle|quad|qquad|,|;)$/.test(name) ? '' : m))
+  t = t.replace(/\\[(\[]|\\[)\]]/g, '') // \( \) \[ \]
+  return t
+}
+
 function formatAnswer(text) {
-  return escapeHtml(text)
+  return escapeHtml(delatex(text))
     .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
     .replace(/`([^`\n]+)`/g, '<code>$1</code>')
-    .replace(/\$\$?([^$\n]+?)\$\$?/g, '<code>$1</code>')
+    .replace(/\$\$\s*([\s\S]+?)\s*\$\$/g, '<code class="math">$1</code>')
+    .replace(/\$([^$\n]+?)\$/g, '<code>$1</code>')
 }
 /** A finite number or null — for anything from the API that feeds maths or styles. */
 function finite(value) {
@@ -299,7 +316,8 @@ function renderLastDeep(lastDeep) {
 
 // ---------- chat ----------
 /** Completed {role, content} turns, oldest first; the last HISTORY_TURNS go with each request. */
-const history = []
+// Kept per mode so Quick never sees (and copies) the pool's answer to the same question.
+const history = { quick: [], deep: [] }
 let busy = false
 
 function scrollToEnd(force) {
@@ -345,7 +363,7 @@ async function ask(question, mode) {
   const buttons = els.composer.querySelectorAll('button')
   buttons.forEach((b) => (b.disabled = true))
   const ui = createAnswerCard(question, mode)
-  const sentHistory = history.slice(-HISTORY_TURNS)
+  const sentHistory = history[mode].slice(-HISTORY_TURNS)
 
   let text = ''
   let finished = false // saw `done` or `error`; otherwise the stream was cut short
@@ -429,7 +447,7 @@ async function ask(question, mode) {
     clearTimeout(timer)
     ui.body.classList.remove('streaming')
     if (!text) ui.body.remove()
-    if (succeeded && text.trim()) history.push({ role: 'user', content: question }, { role: 'assistant', content: text })
+    if (succeeded && text.trim()) history[mode].push({ role: 'user', content: question }, { role: 'assistant', content: text })
     busy = false
     buttons.forEach((b) => (b.disabled = false))
     scrollToEnd(false)

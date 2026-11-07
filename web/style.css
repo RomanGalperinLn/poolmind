@@ -240,3 +240,5 @@ footer { max-width: 1400px; margin: 0 auto; padding: 0 24px 28px; }
   .send-buttons { gap: 8px; }
   .send-buttons button { padding: 8px 10px; }
 }
+
+.text code.math { display: block; margin: 6px 0; padding: 6px 10px; white-space: pre-wrap; }

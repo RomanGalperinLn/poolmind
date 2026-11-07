@@ -1,77 +1,59 @@
-// End-to-end check of the on-device QVAC features (run with Wi-Fi off after setup).
-//   node scripts/smoke_local.js [speech.wav]
-// The WAV must be 16 kHz mono, 16-bit PCM or 32-bit float. Without an argument, macOS synthesises
-// a test sentence with `say`; other systems skip speech-to-text and test the rest on a fixed text.
-import { execFileSync } from 'node:child_process'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
+// Quick offline check of the QVAC local model (Quick mode / Deep fallback). Run with Wi-Fi off after setup.
+//   npm run smoke              # load the local model and stream one answer
+//   npm run smoke -- --pool    # also print the pool coordinator's status (read-only; a down pool only warns)
+// Exits non-zero if the local model fails to load or answer.
 import { close } from '@qvac/sdk'
-import { initLocalModels, transcribePcm, translateText, embedTexts, localComplete, loadState } from '../server/qvac.js'
+import { initLocalModel, localState, localComplete, localModelLabel } from '../server/qvac.js'
+import { loadPoolConfig, apiToken } from '../server/poolConfig.js'
 
-const SAMPLE_TEXT = 'Today we derive the gradient of the cross entropy loss with respect to the logits. The result is the softmax output minus the one hot label.'
+const QUESTION = 'In one sentence, why is the sky blue?'
 
-/** Float32 little-endian samples from a 16 kHz mono WAV (16-bit PCM is converted). */
-function readWavAsFloat32(file) {
-  const buf = fs.readFileSync(file)
-  let format = null
-  let offset = 12
-  while (offset + 8 <= buf.length) {
-    const id = buf.toString('ascii', offset, offset + 4)
-    const size = buf.readUInt32LE(offset + 4)
-    const body = offset + 8
-    if (id === 'fmt ') {
-      format = { tag: buf.readUInt16LE(body), channels: buf.readUInt16LE(body + 2), rate: buf.readUInt32LE(body + 4), bits: buf.readUInt16LE(body + 14) }
-    } else if (id === 'data') {
-      const data = buf.subarray(body, body + size)
-      if (!format || format.channels !== 1 || format.rate !== 16000) throw new Error(`${file}: need 16 kHz mono WAV, got ${JSON.stringify(format)}`)
-      if (format.bits === 32) return data // float32 (tag 3, or WAVE_FORMAT_EXTENSIBLE from afconvert)
-      if (format.bits !== 16) throw new Error(`${file}: need 16-bit PCM or 32-bit float samples`)
-      const out = Buffer.alloc((data.length / 2) * 4)
-      for (let i = 0; i < data.length / 2; i++) out.writeFloatLE(data.readInt16LE(i * 2) / 32768, i * 4)
-      return out
-    }
-    offset = body + size + (size % 2)
-  }
-  throw new Error('No data chunk in WAV')
+async function checkLocal() {
+  await initLocalModel()
+  console.log('local state:', localState)
+  if (localState.state !== 'ready') throw new Error(`${localModelLabel} not ready: ${localState.error ?? localState.state}`)
+  console.log(`Q: ${QUESTION}`)
+  process.stdout.write(`${localModelLabel}: `)
+  let streamed = ''
+  const answer = await localComplete([{ role: 'user', content: QUESTION }], (t) => {
+    streamed += t
+    process.stdout.write(t)
+  })
+  if (!streamed.trim() && !answer.text?.trim()) throw new Error('Local model returned an empty answer')
+  console.log(`\n${answer.tokensPerSecond.toFixed(1)} tok/s · first token ${answer.firstTokenMs ?? '—'} ms · total ${answer.ms} ms`)
 }
 
-let wav = process.argv[2]
-if (!wav && process.platform === 'darwin') {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'poolmind-'))
-  const aiff = path.join(dir, 'speech.aiff')
-  wav = path.join(dir, 'speech.wav')
-  execFileSync('say', ['-o', aiff, SAMPLE_TEXT])
-  execFileSync('afconvert', ['-f', 'WAVE', '-d', 'LEF32@16000', '-c', '1', aiff, wav])
-} else if (!wav) {
-  console.log('ℹ Skipping speech-to-text: no WAV given and speech synthesis (`say`) is macOS-only.')
-  console.log('  To test STT too: npm run smoke -- path\\to\\speech.wav   (16 kHz mono WAV)')
+function layers(member) {
+  if (member.first == null) return member.output ? 'output only' : 'no layers yet'
+  return `layers ${member.first}–${member.last}${member.output ? ' + output' : ''}`
+}
+
+/** Read-only: print the coordinator's state and who holds which layers. Never throws. */
+async function checkPool() {
+  const { poolUrl } = loadPoolConfig()
+  const token = apiToken()
+  try {
+    const res = await fetch(`${poolUrl}/pool/status`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: AbortSignal.timeout(3000)
+    })
+    if (!res.ok) throw new Error(`HTTP ${res.status}${res.status === 401 ? ' (POOL_SECRET differs from the pool host)' : ''}`)
+    const status = await res.json()
+    console.log(`\npool ${poolUrl}: ${status.state} — ${status.message}`)
+    if (status.model) console.log(`  model: ${status.model.label} (${status.model.sizeGB} GB, ${status.model.nLayers} layers)`)
+    for (const m of status.members ?? []) {
+      const where = m.online === false ? 'offline' : `${m.device ?? '?'}`
+      console.log(`  - ${m.name} [${m.role}, ${where}]: ${layers(m)}${m.sliceGB != null ? ` · ${m.sliceGB} GB` : ''}`)
+    }
+    if (!status.members?.length) console.log('  (no members yet)')
+  } catch (error) {
+    console.warn(`\n⚠ pool ${poolUrl} not reachable: ${error.message} — Deep would fall back to the local model.`)
+  }
 }
 
 try {
-  await initLocalModels()
-  console.log('load state:', loadState)
-  let text = SAMPLE_TEXT
-  if (wav) {
-    const pcm = readWavAsFloat32(wav)
-    const result = await transcribePcm(pcm)
-    text = result.text
-    console.log(`STT (${result.ms} ms, ${(pcm.length / 4 / 16000).toFixed(1)} s audio):`, text)
-  } else {
-    console.log('STT skipped; using sample text:', text)
-  }
-  console.log('ES:', await translateText(text, 'es'))
-  const [vec] = await embedTexts([text])
-  console.log('embedding dims:', vec.length)
-  process.stdout.write('LLM: ')
-  const answer = await localComplete(
-    [
-      { role: 'system', content: `Lecture transcript:\n${text}` },
-      { role: 'user', content: 'In one sentence, what is the gradient of cross entropy w.r.t. the logits?' }
-    ],
-    (t) => process.stdout.write(t)
-  )
-  console.log(`\n${answer.tokensPerSecond.toFixed(1)} tok/s`)
+  await checkLocal()
+  if (process.argv.slice(2).includes('--pool')) await checkPool()
 } catch (error) {
   console.error('✖', error)
   process.exitCode = 1
