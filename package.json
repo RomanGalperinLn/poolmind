@@ -1,0 +1,25 @@
+{
+  "name": "poolmind",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "start": "node server/index.js",
+    "worker": "node scripts/start_worker.js",
+    "pool": "bash scripts/start_pool.sh",
+    "setup": "node scripts/setup_models.js",
+    "smoke": "node scripts/smoke_local.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@qvac/sdk": "^0.23.0",
+    "express": "^5.3.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

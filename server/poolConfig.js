@@ -1,0 +1,43 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+export function loadPoolConfig() {
+  const custom = path.join(root, 'config', 'pool.json')
+  const example = path.join(root, 'config', 'pool.example.json')
+  const file = fs.existsSync(custom) ? custom : example
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'))
+  return {
+    topic: process.env.POOL_TOPIC || config.topic,
+    poolUrl: process.env.POOL_URL || config.poolUrl || 'http://127.0.0.1:8080',
+    hostPort: Number(process.env.POOL_PORT || config.hostPort || 8080),
+    hostName: config.hostName || os.hostname().replace(/\.local$/, ''),
+    hostDevice: process.env.POOL_HOST_DEVICE ?? config.hostDevice ?? defaultHostDevice(),
+    minWorkers: Number(process.env.POOL_MIN_WORKERS ?? config.minWorkers ?? 2),
+    discoveryTimeoutMs: Number(config.discoveryTimeoutMs ?? 5000),
+    split: config.split ?? 'equal',
+    workerNames: config.workerNames ?? {},
+    servers: config.servers ?? [],
+    ctxSize: Number(config.ctxSize ?? 4096),
+    file
+  }
+}
+
+function defaultHostDevice() {
+  // The pool host contributes its own GPU as the first slice. "none" = workers only.
+  if (process.platform === 'darwin') return 'MTL0'
+  return 'Vulkan0'
+}
+
+/** First private IPv4 address, used by workers to bind the RPC server to the hotspot LAN. */
+export function lanAddress() {
+  for (const addrs of Object.values(os.networkInterfaces())) {
+    for (const a of addrs ?? []) {
+      if (a.family === 'IPv4' && !a.internal && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a.address)) return a.address
+    }
+  }
+  return null
+}

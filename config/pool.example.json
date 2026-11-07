@@ -1,0 +1,12 @@
+{
+  "topic": "poolmind-greatunihack-2026-change-me",
+  "poolUrl": "http://127.0.0.1:8080",
+  "hostPort": 8080,
+  "hostDevice": "MTL0",
+  "minWorkers": 2,
+  "discoveryTimeoutMs": 5000,
+  "split": "equal",
+  "ctxSize": 4096,
+  "workerNames": {},
+  "servers": []
+}
