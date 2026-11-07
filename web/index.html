@@ -2,82 +2,138 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
   <title>PoolMind</title>
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23256f5c'/><circle cx='11' cy='16' r='4' fill='white'/><circle cx='21' cy='11' r='3' fill='white'/><circle cx='21' cy='21' r='3' fill='white'/></svg>">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2313254a'/><path d='M10 20 16 9 22 20Z' fill='none' stroke='%239fb4d8' stroke-width='1.6' stroke-linejoin='round'/><circle cx='16' cy='9' r='3.2' fill='white'/><circle cx='10' cy='20' r='3.2' fill='white'/><circle cx='22' cy='20' r='3.2' fill='white'/></svg>">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <header class="top">
-    <div class="brand">
-      <h1>PoolMind</h1>
-      <p>One large model split layer by layer across these laptops: private, no cloud, no server.</p>
-    </div>
-    <div class="badges">
-      <span id="netBadge" class="badge">Checking network…</span>
-      <span class="badge ok" title="Every model runs on a laptop in this pool">No cloud AI</span>
-    </div>
-  </header>
-
-  <main class="grid">
-    <section class="card chat" aria-labelledby="chatTitle">
-      <h2 id="chatTitle" class="visually-hidden">Chat</h2>
-      <ol id="messages" class="messages" aria-live="polite">
-        <li class="intro">
-          <p><b>Quick</b> answers on this laptop with QVAC.</p>
-          <p><b>Deep</b> runs a larger model whose layers are spread across the pool, so it can be bigger than any one laptop's memory.</p>
-        </li>
-      </ol>
-      <form id="composer" class="composer">
-        <label for="question" class="visually-hidden">Message</label>
-        <textarea id="question" rows="2" placeholder="Ask anything…  (Enter sends Deep, Shift+Enter for a new line)"></textarea>
-        <div class="send-buttons">
-          <button type="submit" data-mode="quick" class="quick">
-            <strong>Quick</strong><span id="quickSub">This laptop · QVAC</span>
-          </button>
-          <button type="submit" data-mode="deep" class="deep">
-            <strong>Deep</strong><span id="deepSub">Pool</span>
-          </button>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="9" class="mark-bg"/>
+          <path d="M10 20 16 9 22 20Z" class="mark-link"/>
+          <circle cx="16" cy="9" r="3.2" class="mark-node"/>
+          <circle cx="10" cy="20" r="3.2" class="mark-node"/>
+          <circle cx="22" cy="20" r="3.2" class="mark-node"/>
+        </svg>
+        <div>
+          <h1>PoolMind</h1>
+          <p class="tagline">One model, split across these laptops</p>
         </div>
-      </form>
-    </section>
+      </div>
+      <div class="badges">
+        <span id="netBadge" class="badge">Checking network…</span>
+        <span class="badge ok" title="Every model runs on a laptop in this pool">No cloud AI</span>
+      </div>
+    </header>
 
-    <section class="dash" aria-labelledby="poolTitle">
-      <div class="card">
-        <div class="card-head">
-          <h2 id="poolTitle">The pool</h2>
+    <main class="chat" aria-labelledby="chatTitle">
+      <h2 id="chatTitle" class="visually-hidden">Chat</h2>
+      <div id="scroller" class="scroller">
+        <div class="column">
+          <section id="empty" class="empty" aria-labelledby="emptyTitle">
+            <h2 id="emptyTitle" class="greeting">What should the pool think about?</h2>
+            <p class="greeting-sub">
+              <b>Quick</b> answers right here on this laptop. <b>Deep</b> runs a larger model whose layers are spread
+              across the pool, so it can be bigger than any one laptop's memory.
+            </p>
+            <div class="prompts">
+              <button type="button" class="prompt"
+                data-prompt="What does this Python code print?&#10;&#10;x = [1, 2, 3]&#10;y = x&#10;y.append(4)&#10;x = x + [5]&#10;print(len(x), len(y))">
+                <span class="prompt-kind">Code</span>
+                <span class="prompt-text">What does this Python code print?</span>
+                <code class="prompt-code">y = x · y.append(4) · x = x + [5]</code>
+              </button>
+              <button type="button" class="prompt"
+                data-prompt="If 5 machines take 5 minutes to make 5 widgets, how many minutes would it take 100 machines to make 100 widgets?">
+                <span class="prompt-kind">Reasoning</span>
+                <span class="prompt-text">If 5 machines take 5 minutes to make 5 widgets, how long would 100 machines take for 100?</span>
+              </button>
+              <button type="button" class="prompt"
+                data-prompt="Explain in one paragraph how splitting a model layer by layer across laptops works.">
+                <span class="prompt-kind">How it works</span>
+                <span class="prompt-text">Explain how splitting a model layer by layer across laptops works.</span>
+              </button>
+            </div>
+          </section>
+          <ol id="messages" class="messages" aria-live="polite"></ol>
+        </div>
+      </div>
+
+      <div class="composer-wrap">
+        <form id="composer" class="composer">
+          <label for="question" class="visually-hidden">Message</label>
+          <textarea id="question" rows="1" placeholder="Ask anything…"></textarea>
+          <div class="composer-bar">
+            <div class="send-buttons">
+              <button type="submit" data-mode="quick" class="quick">
+                <strong>Quick</strong><span id="quickSub">This laptop · QVAC</span>
+              </button>
+              <button type="submit" data-mode="deep" class="deep">
+                <strong>Deep</strong><span id="deepSub">Pool</span>
+              </button>
+            </div>
+          </div>
+        </form>
+        <p class="fineprint"><span class="keys"><kbd>Enter</kbd> sends Deep · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · </span>Every answer is computed on laptops in this pool, and small models make mistakes.</p>
+      </div>
+    </main>
+
+    <aside class="pool-panel dash" aria-labelledby="poolTitle" data-tone="idle">
+      <section class="pool-hero">
+        <div class="hero-top">
+          <h2 id="poolTitle" class="eyebrow">Pool status</h2>
+          <button type="button" id="refreshBtn" class="ghost-btn">Refresh status</button>
+        </div>
+        <div class="status-line">
+          <span class="status-mark" aria-hidden="true"></span>
+          <p id="poolHeadline" class="headline" role="status">Checking…</p>
           <span id="poolState" class="pill">…</span>
         </div>
+        <p id="poolModel" class="hero-model"></p>
+        <p id="poolTransport" class="pool-transport"></p>
         <p id="poolMessage" class="pool-message"></p>
-        <p id="poolTransport" class="muted small"></p>
+        <button type="button" id="poolToggle" class="pool-toggle" aria-expanded="false" aria-controls="poolBody">Show laptops &amp; layers</button>
+      </section>
+
+      <div id="poolBody" class="pool-body">
+        <section class="pool-section" aria-labelledby="laptopsTitle">
+          <div class="section-head">
+            <h2 id="laptopsTitle">Laptops</h2>
+            <span id="membersCount" class="section-meta"></span>
+          </div>
+          <div id="members" class="members"></div>
+        </section>
+
+        <section class="pool-section" aria-labelledby="layersTitle">
+          <div class="section-head"><h2 id="layersTitle">Layer map</h2></div>
+          <p id="layerSummary" class="small soft"></p>
+          <div id="layerMap" class="layermap"></div>
+          <ul id="layerLegend" class="legend"></ul>
+          <p id="layerSource" class="small soft"></p>
+        </section>
+
+        <section class="pool-section" aria-labelledby="fitTitle">
+          <div class="section-head"><h2 id="fitTitle">Does it fit?</h2></div>
+          <div id="fit" class="fit"></div>
+        </section>
+
+        <section class="pool-section" aria-labelledby="deepTitle">
+          <div class="section-head"><h2 id="deepTitle">Last Deep answer</h2></div>
+          <div id="lastDeep" class="last-deep"></div>
+        </section>
+
+        <p class="pool-about">
+          A capable model needs more memory than any one student laptop has. PoolMind splits it layer by layer across the
+          pool (Apple Metal, CUDA or CPU), so together they run a model none of them can run alone. QVAC runs on every
+          laptop as the local fallback.
+        </p>
       </div>
-
-      <div class="card">
-        <h2>Layer map</h2>
-        <p id="layerSummary" class="muted small"></p>
-        <div id="layerMap" class="layermap"></div>
-        <ul id="layerLegend" class="legend"></ul>
-        <p id="layerSource" class="muted small"></p>
-      </div>
-
-      <div id="members" class="members"></div>
-
-      <div class="card">
-        <h2>Does it fit?</h2>
-        <div id="fit" class="fit"></div>
-      </div>
-
-      <div class="card">
-        <h2>Last Deep answer</h2>
-        <div id="lastDeep" class="last-deep"></div>
-      </div>
-    </section>
-  </main>
-
-  <footer class="muted small">
-    A capable model needs more memory than any one student laptop has. PoolMind splits it layer by layer across the pool
-    (Apple Metal, CUDA or CPU), so together they run a model none of them can run alone. QVAC runs on every laptop as the local fallback.
-  </footer>
+    </aside>
+  </div>
   <script src="app.js" type="module"></script>
 </body>
 </html>

@@ -2,6 +2,8 @@
 const $ = (sel) => document.querySelector(sel)
 const els = {
   netBadge: $('#netBadge'),
+  scroller: $('#scroller'),
+  empty: $('#empty'),
   messages: $('#messages'),
   composer: $('#composer'),
   question: $('#question'),
@@ -9,14 +11,19 @@ const els = {
   deepSub: $('#deepSub'),
   deepBtn: $('button.deep'),
   dash: $('.dash'),
+  poolHeadline: $('#poolHeadline'),
+  poolModel: $('#poolModel'),
   poolState: $('#poolState'),
   poolMessage: $('#poolMessage'),
   poolTransport: $('#poolTransport'),
+  poolToggle: $('#poolToggle'),
+  refreshBtn: $('#refreshBtn'),
   layerSummary: $('#layerSummary'),
   layerMap: $('#layerMap'),
   layerLegend: $('#layerLegend'),
   layerSource: $('#layerSource'),
   members: $('#members'),
+  membersCount: $('#membersCount'),
   fit: $('#fit'),
   lastDeep: $('#lastDeep')
 }
@@ -26,6 +33,7 @@ const POOL_POLL_MS = 2_000
 const POOL_FETCH_TIMEOUT_MS = 5_000
 const HISTORY_TURNS = 6
 const MEMBER_COLOURS = 4 // .m0 … .m3 in style.css
+const COMPOSER_MAX_PX = 240
 
 // ---------- helpers ----------
 function escapeHtml(s) {
@@ -77,6 +85,17 @@ const pct = (part, whole) => `${Math.max(0, Math.min(100, (part / whole) * 100))
 
 // ---------- pool dashboard ----------
 const STATE_LABELS = { ready: 'Ready', loading: 'Loading', discovering: 'Finding laptops', starting: 'Starting', down: 'Down', unreachable: 'Unreachable' }
+/** The large status line at the top of the pool panel, and its accent colour, per pool state. */
+const STATE_HEADLINES = {
+  ready: 'Connected',
+  loading: 'Loading model…',
+  discovering: 'Finding laptops…',
+  starting: 'Connecting…',
+  down: 'Unavailable',
+  unreachable: 'Unavailable',
+  unknown: 'Checking…'
+}
+const STATE_TONES = { ready: 'ok', loading: 'warn', discovering: 'warn', starting: 'warn', down: 'bad', unreachable: 'bad', unknown: 'idle' }
 const BACKENDS = new Set(['Metal', 'CUDA', 'CPU'])
 
 let lastPoolJson = ''
@@ -122,6 +141,8 @@ function setPill(state) {
   const key = Object.hasOwn(STATE_LABELS, state) ? state : 'unknown'
   els.poolState.textContent = STATE_LABELS[key] ?? String(state ?? 'Unknown')
   els.poolState.className = `pill ${key}`
+  els.poolHeadline.textContent = STATE_HEADLINES[key]
+  els.dash.dataset.tone = STATE_TONES[key]
 }
 
 function renderPool(pool) {
@@ -132,6 +153,7 @@ function renderPool(pool) {
   setPill(pool.reachable === false ? 'unreachable' : pool.state)
   els.poolMessage.innerHTML = `${escapeHtml(pool.message ?? '')}${pool.error && !pool.ready ? `<span class="err">${escapeHtml(pool.error)}</span>` : ''}`
   els.poolTransport.textContent = pool.transport ? `Transport: ${pool.transport}` : ''
+  renderModelLine(model)
 
   const local = pool.local ?? {}
   els.quickSub.textContent = `This laptop · QVAC · ${local.ready ? String(local.model ?? '') : `${String(local.state ?? 'starting')}…`}`
@@ -141,6 +163,19 @@ function renderPool(pool) {
   renderMembers(model, members)
   renderFit(model, members)
   renderLastDeep(pool.lastDeep)
+}
+
+function renderModelLine(model) {
+  if (!model) {
+    els.poolModel.textContent = 'No model loaded yet'
+    return
+  }
+  const parts = [String(model.label ?? 'Pool model')]
+  const nLayers = finite(model.nLayers)
+  const size = finite(model.sizeGB)
+  if (nLayers !== null) parts.push(`${num(nLayers)} layers`)
+  if (size !== null) parts.push(`${num(size, 1)} GB`)
+  els.poolModel.textContent = parts.join(' · ')
 }
 
 function renderNetwork(internet) {
@@ -212,7 +247,7 @@ function renderLayerMap(model, members, layerSource) {
       seg.style.left = pct(start, slots)
       seg.style.width = pct(end - start + 1, slots)
       seg.title = `${label}${m.online ? '' : ' (offline)'}`
-      seg.append(el('span', '', escapeHtml(label)))
+      seg.append(el('span', 'visually-hidden', escapeHtml(label)))
       bar.append(seg)
     }
   })
@@ -221,7 +256,7 @@ function renderLayerMap(model, members, layerSource) {
 
   members.forEach((m, i) => {
     const li = el('li', m.online ? '' : 'offline')
-    li.innerHTML = `<span class="swatch ${colourClass(i)}${m.online ? '' : ' offline'}"></span><b>${escapeHtml(m.name)}</b> ${escapeHtml(rangeText(m))}${m.online ? '' : ' <span class="tag bad">offline</span>'}`
+    li.innerHTML = `<span class="swatch ${colourClass(i)}${m.online ? '' : ' offline'}"></span><b>${escapeHtml(m.name)}</b> <span class="range">${escapeHtml(rangeText(m))}</span>${m.online ? '' : ' <span class="tag bad">offline</span>'}`
     els.layerLegend.append(li)
   })
   els.layerSource.textContent = layerSource === 'log' ? "Layer ranges from the engine's load log." : 'Layer ranges from the configured split.'
@@ -229,46 +264,68 @@ function renderLayerMap(model, members, layerSource) {
 
 function renderMembers(model, members) {
   els.members.replaceChildren()
+  const online = members.filter((m) => m.online).length
+  els.membersCount.textContent = members.length ? `${online} of ${members.length} online` : ''
   if (!members.length) {
-    els.members.append(el('div', 'card muted small', 'No laptops have joined the pool yet.'))
+    els.members.append(el('p', 'empty-note', 'No laptops have joined the pool yet.'))
     return
   }
   const nLayers = finite(model?.nLayers)
   members.forEach((m, i) => {
-    const card = el('article', `card member ${colourClass(i)}${m.online ? '' : ' offline'}`)
+    const row = el('article', `member ${colourClass(i)}${m.online ? '' : ' offline'}`)
     const backend = BACKENDS.has(m.backend) ? m.backend : '?'
-    card.append(
-      el(
-        'div',
-        'member-head',
-        `<span class="status-dot" title="${m.online ? 'Online' : 'Offline'}"></span><h3>${escapeHtml(m.name)}</h3>` +
-          `<span class="tag">${m.role === 'host' ? 'Pool host' : 'Worker'}</span><span class="tag backend">${escapeHtml(backend)}</span>`
-      )
-    )
-    if (m.device) card.append(el('div', 'device muted small', escapeHtml(m.device)))
-    if (!m.online) card.append(el('div', 'offline-note', 'Offline: its layers are missing from the pool'))
-
-    const rows = []
     const first = finite(m.first)
     const last = finite(m.last)
     const count = finite(m.layerCount)
-    const of = count !== null && nLayers ? ` · ${num(count)} of ${num(nLayers + 1)}` : ''
-    if (first !== null && last !== null) rows.push(['Layers', `${num(first)}–${num(last)}${m.output ? ' (+ output)' : ''}${of}`])
-    else if (m.output) rows.push(['Layers', `Output layer only${of}`])
-    else rows.push(['Layers', 'None assigned yet'])
+    let layers = 'none'
+    if (first !== null && last !== null) layers = `${num(first)}–${num(last)}${m.output ? ' + out' : ''}`
+    else if (m.output) layers = 'output only'
+    const of = count !== null && nLayers ? `${num(count)} of ${num(nLayers + 1)} layers` : ''
+
+    row.append(
+      el(
+        'div',
+        'row-main',
+        `<span class="status-dot" title="${m.online ? 'Online' : 'Offline'}"></span>` +
+          `<h3>${escapeHtml(m.name)}</h3><span class="role">${m.role === 'host' ? 'Pool host' : 'Worker'}</span>` +
+          `<span class="layers num" title="Layers held">${escapeHtml(layers)}</span>`
+      ),
+      el(
+        'div',
+        'row-sub',
+        `<span class="device">${m.device ? `${escapeHtml(m.device)}` : 'Unknown device'}</span><span class="tag backend">${escapeHtml(backend)}</span>` +
+          `<span class="of num">${of}</span>`
+      )
+    )
+    if (!m.online) row.append(el('div', 'offline-note', 'Offline: its layers are missing from the pool'))
+
+    // Thin bar: how much of this laptop's usable memory its slice takes.
     const slice = finite(m.sliceGB)
-    if (slice !== null) rows.push(['Slice in memory', `${num(slice, 1)} GB <span class="muted">${m.sliceSource === 'log' ? '(measured)' : '(estimated from split)'}</span>`])
     const usable = finite(m.usableGB)
-    rows.push(['Usable memory', usable !== null ? `${num(usable, 1)} GB${m.usableNote ? `<span class="note">${escapeHtml(m.usableNote)}</span>` : ''}` : '<span class="muted">not reported</span>'])
-    card.append(el('dl', 'facts', rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')))
-    els.members.append(card)
+    const meter = el('div', 'membar')
+    if (slice !== null && usable !== null && usable > 0) {
+      const fill = el('div', 'fill')
+      fill.style.width = pct(slice, usable)
+      meter.append(fill)
+      meter.title = `Slice uses ${num(Math.round((slice / usable) * 100))}% of usable memory`
+    }
+    const sliceText =
+      slice !== null
+        ? `<span class="num">${num(slice, 1)} GB</span> ${m.sliceSource === 'log' ? 'measured' : 'estimated'}`
+        : 'Slice size unknown'
+    const usableText =
+      usable !== null
+        ? `of <span class="num">${num(usable, 1)} GB</span> usable${m.usableNote ? ` <span class="note">· ${escapeHtml(m.usableNote)}</span>` : ''}`
+        : 'usable memory not reported'
+    row.append(meter, el('div', 'memcap', `<span>${sliceText}</span><span>${usableText}</span>`))
+    els.members.append(row)
   })
 }
 
 function renderFit(model, members) {
   const size = finite(model?.sizeGB)
   if (size === null || size <= 0) {
-    els.fit.innerHTML = '<p class="muted small">Model size not known yet.</p>'
+    els.fit.innerHTML = '<p class="soft small">Model size not known yet.</p>'
     return
   }
   const label = escapeHtml(model.label ?? 'the model')
@@ -287,7 +344,6 @@ function renderFit(model, members) {
   const bar = (value, cls, withMarker) =>
     `<div class="bar">${value !== null ? `<div class="fill ${cls}" style="width:${pct(value, scale)}"></div>` : ''}${withMarker ? marker : ''}</div>`
   els.fit.innerHTML = `
-    <p class="verdict">${verdict}</p>
     <div class="bars">
       <span class="name">Whole model</span>${bar(size, 'model', false)}<span class="num">${num(size, 1)} GB</span>
       ${rows
@@ -297,22 +353,40 @@ function renderFit(model, members) {
         )
         .join('')}
     </div>
-    <p class="muted small">Laptop bars show usable memory; the dashed line marks the whole model (${num(size, 1)} GB).</p>`
+    <p class="verdict">${verdict}</p>
+    <p class="soft small">Laptop bars show usable memory; the dashed line marks the whole model (${num(size, 1)} GB).</p>`
 }
 
 function renderLastDeep(lastDeep) {
   const tps = finite(lastDeep?.tokensPerSecond)
   if (!lastDeep || tps === null) {
-    els.lastDeep.innerHTML = '<p class="muted">No Deep answer yet.</p>'
+    els.lastDeep.innerHTML = '<p class="soft small">No Deep answer yet. Ask something in Deep mode to measure the pool.</p>'
     return
   }
   const first = finite(lastDeep.firstTokenMs)
   const at = finite(lastDeep.at)
   els.lastDeep.innerHTML = `
     <div class="stat"><b>${num(tps, 1)}</b><span>tokens / s</span></div>
-    ${first !== null ? `<div class="stat"><b>${num(first / 1000, 1)} s</b><span>to first token</span></div>` : ''}
-    ${at !== null ? `<div class="stat at"><b>${escapeHtml(new Date(at).toLocaleTimeString())}</b><span>answered at</span></div>` : ''}`
+    ${first !== null ? `<div class="stat"><b>${num(first / 1000, 1)}<small> s</small></b><span>to first token</span></div>` : ''}
+    ${at !== null ? `<p class="at">Answered at ${escapeHtml(new Date(at).toLocaleTimeString())}</p>` : ''}`
 }
+
+// Manual refresh; the 2 s poll keeps running on its own.
+els.refreshBtn.addEventListener('click', async () => {
+  els.refreshBtn.disabled = true
+  els.refreshBtn.textContent = 'Checking…'
+  lastPoolJson = '' // re-render even if nothing changed, so the click visibly does something
+  await refreshPool()
+  els.refreshBtn.disabled = false
+  els.refreshBtn.textContent = 'Refresh status'
+})
+
+// On narrow screens the pool details collapse under the status ring.
+els.poolToggle.addEventListener('click', () => {
+  const open = els.dash.classList.toggle('open')
+  els.poolToggle.setAttribute('aria-expanded', String(open))
+  els.poolToggle.textContent = open ? 'Hide laptops & layers' : 'Show laptops & layers'
+})
 
 // ---------- chat ----------
 /** Completed {role, content} turns, oldest first; the last HISTORY_TURNS go with each request. */
@@ -321,8 +395,25 @@ const history = { quick: [], deep: [] }
 let busy = false
 
 function scrollToEnd(force) {
-  const box = els.messages
+  const box = els.scroller
   if (force || box.scrollHeight - box.scrollTop - box.clientHeight < 80) box.scrollTop = box.scrollHeight
+}
+
+/** The composer grows with its text up to COMPOSER_MAX_PX, then scrolls. */
+function autosize() {
+  const box = els.question
+  box.style.height = 'auto'
+  box.style.height = `${Math.min(box.scrollHeight, COMPOSER_MAX_PX)}px`
+}
+els.question.addEventListener('input', autosize)
+
+// Example prompts fill the composer; you still choose Quick or Deep.
+for (const button of document.querySelectorAll('.prompt')) {
+  button.addEventListener('click', () => {
+    els.question.value = button.dataset.prompt ?? ''
+    autosize()
+    els.question.focus()
+  })
 }
 
 els.question.addEventListener('keydown', (e) => {
@@ -338,21 +429,22 @@ els.composer.addEventListener('submit', (e) => {
   const question = els.question.value.trim()
   if (!question || busy) return
   els.question.value = ''
+  autosize()
   ask(question, mode)
 })
 
 function createAnswerCard(question, mode) {
-  els.messages.querySelector('.intro')?.remove()
+  els.empty.hidden = true
   els.messages.append(el('li', 'msg user', `<div class="bubble">${escapeHtml(question)}</div>`))
   const card = el('li', 'msg answer')
-  const head = el('div', 'answer-head')
-  const chip = el('span', `chip ${mode === 'deep' ? 'pool' : 'local'}`, mode === 'deep' ? 'Deep · connecting…' : 'Quick · connecting…')
-  head.append(chip)
   const fallback = el('div', 'fallback')
   fallback.hidden = true
   const body = el('div', 'text streaming')
+  const meta = el('div', 'answer-meta')
+  const chip = el('span', `chip ${mode === 'deep' ? 'pool' : 'local'}`, mode === 'deep' ? 'Deep · connecting…' : 'Quick · connecting…')
   const stats = el('div', 'stats')
-  card.append(head, fallback, body, stats)
+  meta.append(chip, stats)
+  card.append(fallback, body, meta)
   els.messages.append(card)
   scrollToEnd(true)
   return { chip, fallback, body, stats }
